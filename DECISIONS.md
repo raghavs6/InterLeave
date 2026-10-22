@@ -206,3 +206,59 @@ Rules (also in `AGENTS.md`, section 2):
   - One branch per step: too many branches and PRs for a solo project.
   - Everyone on one long-lived branch: phases mix, and a PR can no longer be reviewed as one unit.
 - **Learn:** A branch is a unit of review. Match it to the size of the review you want.
+
+## D-017: One workspace, one package, with a library crate and a program crate
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** The repo is a Cargo workspace with one package, `crates/interleave`. The package has a library crate (`src/lib.rs`) that holds all logic, and a program crate (`src/main.rs`) that only parses flags and calls the library.
+- **Why:** Tests in a package's `tests/` folder can call only its library crate, not `main.rs`. With the logic in `lib.rs`, the end-to-end tests (phase 1, step 3) can start the proxy directly. A workspace now costs one 3-line file and matches the brief ("one Cargo workspace").
+- **Rejected:**
+  - Several packages now (`interleave-proxy`, `interleave-cli`, ...): structure for code that does not exist yet. We split out a package when a part needs its own heavy dependencies (for example the analyzer, because `pg_query` builds C code).
+  - One package with no workspace: a later split would move files and change paths.
+  - Only `main.rs`: the logic could not be tested from `tests/`.
+- **Learn:** In Rust, a *package* is a `Cargo.toml` folder and a *crate* is one compile unit inside it. Put logic in the library crate and keep `main.rs` thin, so tests can reach everything.
+
+## D-018: CLI is `interleave proxy --listen --upstream`, built with clap derive
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** The program has one subcommand for now, `proxy`, with two flags: `--listen` (default `127.0.0.1:6432`) and `--upstream` (default `127.0.0.1:5432`). Both are typed as `SocketAddr`. The parser uses clap's derive API.
+- **Why:**
+  - A subcommand now avoids a breaking change when `init`, `record`, `capture`, `analyze` and `attack` arrive.
+  - The name is `proxy`, not `capture`. In `PROJECT.md`, capture means the proxy *plus* a request driver (phase 3). `proxy` names what phase 1 builds.
+  - The listen default is `127.0.0.1`, not `0.0.0.0`. The MVP has no TLS, so by default no other machine can connect. Docker users pass `--listen 0.0.0.0:6432` on purpose.
+  - `SocketAddr` makes clap reject a bad address (`--listen banana`) before our code runs.
+  - Derive means we write a plain struct, and clap builds the parser and `--help` from it. Less code than the builder API, and the struct documents the flags.
+- **Rejected:**
+  - Flat flags with no subcommand: breaks the CLI later.
+  - A hostname for upstream (`db:5432` in Docker compose): `SocketAddr` needs an IP. We change the type when the Docker service needs it (phase 8).
+  - Adding `--trace` now: nothing uses it until step 7. A flag that does nothing misleads.
+- **Learn:** Let the type system validate input at the edge. A typed flag turns a whole class of runtime errors into a clear message at startup.
+
+## D-019: Standard-library errors for now, no anyhow
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** `main` returns `Result<(), Box<dyn std::error::Error>>`. We add no error crate yet.
+- **Why:** `Box<dyn Error>` means "any error type, stored on the heap". It is in the standard library, and `?` works with it. Step 1 has no error that needs extra context.
+- **Rejected:**
+  - `anyhow`: nicer error messages with context, but a new crate, and nothing needs it yet. We revisit when real I/O errors appear (step 2 or step 9).
+  - `thiserror` (custom error enums): useful when callers must match on error kinds. No caller does that yet.
+- **Learn:** Start with the standard library. Add a crate when a real problem shows up, not before.
+
+## D-020: Phase 1 goes in ten small steps, on a branch based on PR #2
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** Phase 1 follows the ten steps in `docs/phase1-plan.md`: skeleton, raw relay, test harness, startup phase, framing, decode, tracer, extended-protocol tests, shutdown, PR. Each step is explained and approved before its code. The branch `phase-1-proxy` starts from PR #2's branch, not from `main`, and uses edition 2024 with no toolchain pin.
+- **Why:**
+  - A working end-to-end path (steps 1 to 3) comes before any parsing, so a relay bug shows up early.
+  - The test harness (step 3) comes before parsing, so every later step has an automatic check.
+  - Decoding (step 6) reads a copy of the bytes. A decode bug cannot break the relay.
+  - PR #2 (D-015, D-016) was still open. Starting from `main` would make two PRs use the same D-numbers.
+- **Rejected:**
+  - All of phase 1 in one go: too much to review and learn at once (Raghav asked for step by step).
+  - Parse messages first, relay later: nothing to test the parser against.
+  - A `rust-toolchain.toml` pin: any recent stable Rust works now. CI can pin later.
+- **Learn:** Order steps so that each one has a check that already works. Build the test path before the clever part.
