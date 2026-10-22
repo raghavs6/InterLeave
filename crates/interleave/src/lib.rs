@@ -3,9 +3,11 @@
 //! The proxy logic lives in this library so that tests in `tests/` can call it.
 //! `main.rs` only parses flags and calls into here.
 
+use std::io;
 use std::net::SocketAddr;
 
 use clap::{Args, Parser, Subcommand};
+use tokio::net::{TcpListener, TcpStream};
 
 /// Command-line interface for the `interleave` program.
 #[derive(Debug, Parser)]
@@ -30,6 +32,40 @@ pub struct ProxyArgs {
     /// Address of the real Postgres (a test database only, never production).
     #[arg(long, default_value = "127.0.0.1:5432")]
     pub upstream: SocketAddr,
+}
+
+/// Accept app connections on `listen` and relay each one to `upstream`.
+///
+/// Runs until the process ends. Shutdown comes in phase 1, step 9.
+pub async fn run_proxy(listen: SocketAddr, upstream: SocketAddr) -> io::Result<()> {
+    let listener = TcpListener::bind(listen).await?;
+    eprintln!("interleave: listening on {listen}, upstream {upstream}");
+    loop {
+        let (client, peer) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                // One failed accept (for example, too many open files) must not stop the proxy.
+                eprintln!("interleave: accept failed: {e}");
+                continue;
+            }
+        };
+        tokio::spawn(async move {
+            if let Err(e) = relay(client, upstream).await {
+                eprintln!("interleave: connection from {peer}: {e}");
+            }
+        });
+    }
+}
+
+/// Open one upstream connection for this client and copy bytes both ways until both sides close.
+async fn relay(mut client: TcpStream, upstream: SocketAddr) -> io::Result<()> {
+    let mut server = TcpStream::connect(upstream).await?;
+    // Postgres messages are small and each one waits for an answer, so Nagle's
+    // algorithm only adds delay. Postgres sets TCP_NODELAY on its side too.
+    client.set_nodelay(true)?;
+    server.set_nodelay(true)?;
+    tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+    Ok(())
 }
 
 #[cfg(test)]

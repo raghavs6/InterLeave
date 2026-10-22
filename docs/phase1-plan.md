@@ -151,3 +151,9 @@ Go comparison: a Tokio task is like a goroutine, and `.await` is like a blocking
 
 ### DECISIONS.md entries this step adds
 D-021 (Tokio and its features), D-022 (1-to-1 connections, no pool), D-023 (task per connection with `copy_bidirectional`), D-024 (TCP_NODELAY), D-025 (per-connection errors to stderr; shutdown deferred to step 9).
+
+### Step 2 result (2026-10-22)
+- `psql -p 6432 -c 'SELECT 1'` printed `1`. `pg_stat_ssl` showed `ssl = f` for the connection.
+- `pgbench -i`, then `pgbench -c 8 -j 2 -T 10` through the proxy: 15,960 transactions, 0 failed.
+- With upstream down, each client got "server closed the connection", the proxy printed `Connection refused`, and it kept running.
+- One unbenchmarked side note: in a debug build, one 10-second run had 5.0 ms average latency through the proxy and 3.3 ms direct. That is one run, not a finding (AGENTS.md: 5 runs, release build). Phase 9 measures overhead properly.
