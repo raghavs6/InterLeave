@@ -1,0 +1,174 @@
+# Decisions
+
+This file is a log of every decision in interLeave. Each entry says what we decided, why, which options we did not pick, and what to learn from it. Read it to see how the project got to where it is.
+
+Rules (also in `AGENTS.md`, section 2):
+- Add an entry after every decision, in the same PR as the work.
+- Newest entry at the bottom. Number entries in order.
+- Never rewrite an old entry. To change a decision, add a new entry that says "Supersedes D-00N". Then change only the old entry's **Status** line.
+
+## Entry template
+
+```markdown
+## D-000: Short title
+
+- **Date:** YYYY-MM-DD
+- **Status:** Accepted | Superseded by D-00N
+- **Decision:** What we chose, in one or two sentences.
+- **Why:** The reasons, in plain words.
+- **Rejected:**
+  - Option A: why not.
+  - Option B: why not.
+- **Learn:** The idea behind the choice, so you can use it again.
+```
+
+---
+
+## D-001: Build the race-bug finder first
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** Build the Postgres race-bug finder (then called "Racehound") as the next project. It ranked first of 15 ideas.
+- **Why:** It scored highest on usefulness, resume value, depth, and difference from other tools at the same time. The problem costs real money (double coupons, oversold stock). The research tools that do this (ACIDRain, IsoDiff) were never made into products. Its output is proof (a failing test), not a warning.
+- **Rejected:**
+  - Lockstep (Postgres migration rehearsal under load): easier to ship and good for users, but less depth. It stays as the backup plan if the wire protocol takes all the time.
+  - Freshread (read-your-writes replica routing): strong distributed-systems signal, but a smaller user pain.
+  - AI-infra ideas (Embedsync and others): less fit for a backend/distributed-systems internship goal.
+- **Learn:** Pick a project where the hard part is also the useful part. Here the hard part (protocol proxy and controlled timing) is exactly what makes the product work.
+
+## D-002: Rename Racehound to interLeave
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** The project is called **interLeave**. The CLI command is `interleave`. The repo is `raghavs6/interleave`.
+- **Why:** The name says what the tool does. An *interleaving* is the order in which the steps of two requests mix. interLeave picks the interleaving on purpose.
+- **Rejected:**
+  - Racehound: the old working name. It says "hunts races" but not how.
+- **Learn:** A name that names the core mechanism helps people remember what the tool does.
+
+## D-003: Intercept at the Postgres wire protocol
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** interLeave is a proxy that speaks the Postgres wire protocol. The app changes only its database port (5432 to 6432).
+- **Why:** The wire protocol is the one thing every language and every ORM uses. So one proxy works for Django, Rails, Prisma, FastAPI and Go, with zero app code changes. The proxy sees every message, so it can hold one.
+- **Rejected:**
+  - ORM hooks: one plugin per ORM. Much more code, and each plugin breaks when the ORM changes.
+  - A Postgres extension: needs install rights on the database server, and cannot see app-side timing.
+- **Learn:** Put a tool at the narrowest shared layer. Everything above it then works with no extra effort. The cost: the proxy knows less about the app (it sees SQL, not function names).
+
+## D-004: Write interLeave in Rust
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** All of interLeave is Rust. Go is the runner-up. Supersedes the earlier plan of a Go core.
+- **Why:** Rust has a maintained Postgres protocol crate (`pgwire`) and bindings to the real Postgres parser (`pg_query`). With Tokio, "hold this connection" is a plain `.await` on a signal. PgDog and PgCat are Postgres proxies in Rust, so the design has prior art. Rust ships as one binary. It has no garbage collector and gives a strong signal for database and infrastructure roles.
+- **Rejected:**
+  - Go: fastest for me to build (I know it), with `pgproto3` and `pg_query_go`. But it has a garbage collector, needs cgo for the parser, and gives a weaker systems signal. Pick Go only if a working demo in 2 weeks matters more than the rest.
+  - C++: no maintained server-side protocol library, so I would write the codec. Async I/O is harder, memory bugs in network parsing are likely, and packaging is slow for users.
+  - Java: needs a JVM and has no well-known server-side Postgres protocol library.
+  - Python: too slow for a byte relay and hard to ship as one binary. Used only for the example app.
+- **Cost:** about 1 to 2 extra weeks to learn async Rust and the borrow checker (an estimate, not a measurement).
+- **Learn:** Choose a language by the libraries that already exist for the hard part, then by your goal. Speed was not the reason: a test tool can add 100 microseconds per query and still be fine.
+
+## D-005: No separate C++ part
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** interLeave has no C++ component. Supersedes the earlier plan of a C++ analyzer (`sqlscope`) next to a Go core.
+- **Why:** Rust already calls libpg_query natively and already gives the systems-language signal. A C++ part would add a second toolchain and no product gain.
+- **Rejected:**
+  - Go core with a C++ analyzer: two toolchains, about 1 extra week. It made sense only while Rust was not an option.
+  - All C++: about 3 to 4 extra weeks, mostly plumbing.
+- **Learn:** Add a second language only when it does something the first cannot. "It looks good on a resume" is not enough if the main language already gives that signal.
+
+## D-006: Rust crates for the core
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** Tokio (async runtime), `pgwire` (message types), `pg_query` (parser and fingerprints), `tokio-postgres` (side connection for `pg_blocking_pids`), `hyper` (HTTP record proxy), `clap` (CLI), `serde` and `serde_json` (YAML scenarios, JSONL traces). `axum` for the control API later. `testcontainers` for tests. `cargo-dist` for releases.
+- **Why:** Each is the standard, maintained choice for its job. `pg_query` is the real Postgres parser, so it never disagrees with the server, and its fingerprints group the same query with different values.
+- **Rejected:**
+  - Writing the protocol codec by hand: weeks of edge cases (pipelining, COPY, notices).
+  - Regex or `sqlparser-rs` for SQL: regex breaks on CTEs and subqueries; `sqlparser-rs` is generic SQL and can miss Postgres syntax.
+  - async-std: no longer maintained.
+  - A full web framework for the record proxy: more than a pass-through needs. `hyper` gives the low-level control to let one request through at a time.
+- **Learn:** For anything that must match Postgres exactly (the parser, the protocol), reuse Postgres's own code or a library built on it. A look-alike will disagree in the edge cases you most need.
+
+## D-007: Detect lock waits with pg_blocking_pids
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** While the gate holds request A, a side connection polls `pg_blocking_pids`. If B waits on a lock that A holds, the gate releases A at once and records "safe". A hard timeout is the backstop.
+- **Why:** If the code is correct (for example it uses `SELECT ... FOR UPDATE`), B waits for A, and A waits for the gate. Without this check the test hangs forever. Postgres tells us directly who waits on whom.
+- **Rejected:**
+  - Timeouts only: slow, and a timeout cannot tell "safe" from "slow".
+- **Learn:** When you hold one party in a test, you can create a deadlock that the real system never has. Always have a way to see "the other side is waiting on me".
+
+## D-008: v1 records scenarios instead of asking developers to write them
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** v1 has `interleave record`. It starts a small HTTP proxy in front of the app. The developer runs their existing tests (or clicks through the app once). The proxy lets one request through at a time, and interLeave writes the scenario file itself. The attack then replays each risky request against a copy of itself.
+- **Why:** Writing YAML for every endpoint is the main reason a developer would give up. Record mode cuts the work to two steps: change the database port, and run tests they already have. One request at a time means every SQL statement maps to exactly one request, with no guessing.
+- **Rejected:**
+  - Hand-written YAML for every endpoint as the only way: too much effort for a first try. It stays as the fallback (D-010).
+  - OpenAPI import: deferred (D-009).
+- **Learn:** Adoption is part of the design. Find the step where users quit, and remove it before you add features.
+
+## D-009: Defer OpenAPI import
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** Generating scenarios from the app's OpenAPI file is not in v1.
+- **Why:** Generated request bodies often fail validation or need real ids from the database. Record mode (D-008) gives real, valid requests for less work.
+- **Rejected:**
+  - OpenAPI import in v1: zero effort for the user only in theory; in practice it needs fixes for each app.
+- **Learn:** "Zero effort" features often move the effort to a worse place. Real recorded traffic beats generated guesses.
+
+## D-010: Hand-written YAML is the fallback
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** A developer can still write a short YAML scenario (requests plus SQL invariants) by hand. Use it for a few risky endpoints and in CI. Developers also edit generated YAML to add an invariant or change a user id.
+- **Why:** It is easy to read and review in a PR, and it needs no code.
+- **Rejected:**
+  - A code SDK only: higher cost for a first try. It may come later as an add-on.
+- **Learn:** Keep a plain-file path even when you have automation. It is easy to debug and review.
+
+## D-011: v1 setup helpers: init, one Docker service, reused login, ranked results
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** v1 also includes:
+  - `interleave init`: reads `DATABASE_URL` from the app's env or config, saves the test database as the reset template, and writes a starter config with the ports filled in.
+  - One Docker image that developers add as a service in their existing `docker-compose.yml`. They install nothing on their own machine.
+  - Login once: the scenario names one login request. interLeave runs it once and reuses the token or cookie for every replayed request.
+  - Ranked results: the analyzer ranks endpoints by risk, so the attack runs the likely bugs first and a short CI run still finds them.
+- **Why:** Each one removes a setup step where a new user could get stuck.
+- **Rejected:**
+  - Leaving these for later: the tool would work but few people would get past setup.
+- **Learn:** Count the steps from "I heard of this tool" to "I saw my first result". Each step you remove brings more users.
+
+## D-012: Test database only; reset from a Postgres template each run
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** interLeave runs only against a test copy of the database, never production. Before each run it resets the database with `CREATE DATABASE ... TEMPLATE`.
+- **Why:** The gate forces bugs to happen, so it breaks data on purpose. That is fine only on a copy. The oracle compares runs, so every run must start from the same state. A template copy of a small database takes under a second.
+- **Rejected:**
+  - `pg_dump` and restore: much slower.
+  - Roll back a wrapping transaction: impossible, because the app commits its own transactions.
+  - Docker volume snapshots: slower, and work only with Docker.
+- **Learn:** A tool that compares runs needs a fast, exact reset. Find the cheapest reset the system already has (here, Postgres templates).
+
+## D-013: Use CLAUDE.md to point agents at AGENTS.md
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** Add a one-line `CLAUDE.md` that imports `AGENTS.md`. Keep all rules in `AGENTS.md`. File names are upper case (`AGENTS.md`, `PROJECT.md`, `DECISIONS.md`), the same as in quotad.
+- **Why:** Many coding agents read `AGENTS.md`, but Claude Code reads `CLAUDE.md`. One import line means every agent gets the same rules from one file.
+- **Rejected:**
+  - Copy the rules into both files: they would drift apart.
+  - Only `AGENTS.md`: Claude Code might not load it automatically.
+- **Learn:** Keep one source of truth, and point other entry points at it.
