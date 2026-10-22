@@ -172,3 +172,14 @@ Rules (also in `AGENTS.md`, section 2):
   - Copy the rules into both files: they would drift apart.
   - Only `AGENTS.md`: Claude Code might not load it automatically.
 - **Learn:** Keep one source of truth, and point other entry points at it.
+
+## D-014: Commit often; open a PR only after each major phase
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** Agents commit (and push) often, at least once per verified step. They open a pull request only when a major phase of the build plan is done, not for every change.
+- **Why:** Small commits keep a clear history and make each step easy to undo. A PR per change means too many reviews. One PR per phase gives one review that tells a full story.
+- **Rejected:**
+  - A PR for every step: too much review noise for a solo project.
+  - Few large commits: hard to see why each change was made, and hard to undo one step.
+- **Learn:** Commits are for history and safety. PRs are for review. Size each one for its job.
