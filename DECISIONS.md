@@ -183,3 +183,26 @@ Rules (also in `AGENTS.md`, section 2):
   - A PR for every step: too much review noise for a solo project.
   - Few large commits: hard to see why each change was made, and hard to undo one step.
 - **Learn:** Commits are for history and safety. PRs are for review. Size each one for its job.
+
+## D-015: Raghav is a co-author on every commit
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** Every commit ends with the trailer `Co-Authored-By: Raghav <206020275+raghavs6@users.noreply.github.com>`.
+- **Why:** Agents write the code, but I design and approve every step. The trailer makes GitHub show me on each commit and in my contribution graph. The noreply address links the commit to my account without showing my real email.
+- **Rejected:**
+  - No trailer: commits would show only the agent, which hides my part in the work.
+  - My university email: it would be public in the git history.
+- **Not changed:** the commits already merged in PR #1 keep their old messages. Adding the trailer to them would mean rewriting `main`'s history, which breaks every existing clone.
+- **Learn:** Git trailers are lines at the end of a commit message that tools read. `Co-Authored-By` is the one GitHub uses to credit more than one person.
+
+## D-016: One branch per major phase
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** Each major phase of the build plan gets its own branch, named `phase-N-short-name` (for example `phase-1-proxy`), started from the latest `main`. Only one agent or thread commits to a phase branch at a time. The phase ends with one PR from that branch (D-014).
+- **Why:** One branch keeps all the commits of a phase together, so the PR tells one story. One writer at a time stops two agents from pushing over each other's work.
+- **Rejected:**
+  - One branch per step: too many branches and PRs for a solo project.
+  - Everyone on one long-lived branch: phases mix, and a PR can no longer be reviewed as one unit.
+- **Learn:** A branch is a unit of review. Match it to the size of the review you want.
