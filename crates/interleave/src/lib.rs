@@ -34,12 +34,20 @@ pub struct ProxyArgs {
     pub upstream: SocketAddr,
 }
 
-/// Accept app connections on `listen` and relay each one to `upstream`.
+/// Open the listening port. Pass port 0 to let the OS pick a free port
+/// (tests do this), then read it back with `TcpListener::local_addr`.
+pub async fn bind(listen: SocketAddr) -> io::Result<TcpListener> {
+    TcpListener::bind(listen).await
+}
+
+/// Accept app connections on `listener` and relay each one to `upstream`.
 ///
 /// Runs until the process ends. Shutdown comes in phase 1, step 9.
-pub async fn run_proxy(listen: SocketAddr, upstream: SocketAddr) -> io::Result<()> {
-    let listener = TcpListener::bind(listen).await?;
-    eprintln!("interleave: listening on {listen}, upstream {upstream}");
+pub async fn serve(listener: TcpListener, upstream: SocketAddr) -> io::Result<()> {
+    eprintln!(
+        "interleave: listening on {}, upstream {upstream}",
+        listener.local_addr()?
+    );
     loop {
         let (client, peer) = match listener.accept().await {
             Ok(pair) => pair,

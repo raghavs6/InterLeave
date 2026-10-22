@@ -8,3 +8,7 @@ description = "Finds race bugs in Postgres-backed web apps and makes them happen
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util"] }
+
+[dev-dependencies]
+# Tests only: run psql/pgbench as async child processes with a time limit.
+tokio = { version = "1.54", features = ["process", "time"] }

@@ -316,3 +316,44 @@ Rules (also in `AGENTS.md`, section 2):
   - The `tracing` crate now: the standard structured logger for Tokio, and we will likely want it, but it is a new crate and step 2 does not need it.
   - A cancellation token now: correct, but a second new idea in this step. Step 9 is about shutdown alone.
 - **Learn:** Isolate failures at the smallest unit that makes sense (here, one connection). Write down a known gap so that it gets closed on purpose.
+
+## D-026: End-to-end tests use a running Postgres named by INTERLEAVE_TEST_PG
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** The end-to-end tests read the test Postgres address from `INTERLEAVE_TEST_PG` (as `host:port`, for example `127.0.0.1:55432`). User, password and database come from the standard libpq env vars (`PGUSER`, `PGPASSWORD`, `PGDATABASE`), which `psql` and `pgbench` read themselves. If `INTERLEAVE_TEST_PG` is missing, the tests **fail** with a message that says how to set it. `docker-compose.test.yml` starts Postgres 16 on `127.0.0.1:55432` for a laptop.
+- **Why:** It works in every place we run tests: a laptop with Docker, GitHub Actions (`services: postgres`, later with a 16/17/18 matrix), and a machine with no Docker (this cloud container, where Postgres runs from local binaries). A failing test, not a skipped one, means a green run always means the tests ran.
+- **Changed from the plan:** the plan said a full URL (`postgres://...`). Parsing a URL needs a crate or fragile hand code, and the proxy needs only `host:port`. libpq already reads the other settings from its own env vars, so we reuse them.
+- **Rejected:**
+  - testcontainers: the test starts Docker itself. Nicest on a laptop, but it cannot run without Docker, and it adds a crate.
+  - The test runs `initdb` and `pg_ctl` itself: needs Postgres server binaries everywhere, and `initdb` refuses to run as root, which breaks in containers.
+  - Skip when the var is missing: a skipped test looks green while nothing ran.
+- **Not yet verified:** the compose file itself. This machine has no Docker. Raghav runs it first on his laptop.
+- **Learn:** Put the test's dependencies at the edge (an env var) so the same test runs on a laptop, in CI and in odd environments. Reuse the standard settings a tool already reads instead of inventing new ones.
+
+## D-027: Split run_proxy into bind and serve; tests listen on port 0
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** The library has `bind(addr)` (open the port) and `serve(listener, upstream)` (accept and relay). `main` calls both. Tests bind `127.0.0.1:0`, read the real port back with `local_addr()`, and start `serve` in a task.
+- **Why:** Port 0 tells the OS to pick any free port. Tests run in parallel, so two tests never fight over 6432, and a proxy the developer already runs on 6432 does not break `cargo test`. To learn the port, the test needs the listener before serving starts, hence the split.
+- **Rejected:**
+  - Fixed test ports (6433, 6434, ...): collide with other programs and with each other.
+  - `run_proxy` sends its port back on a channel: more moving parts for the same result.
+- **Learn:** Let the OS assign ports in tests. Design the API so the caller can see what was assigned.
+
+## D-028: Tests run real psql and pgbench as async child processes with a time limit
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** The tests start the real `psql` and `pgbench` programs with `tokio::process::Command`, wrapped in `tokio::time::timeout` (20 s) with `kill_on_drop(true)`. pgbench runs a fixed count: `-c 8 -j 2 -t 50`, and the test checks for `400/400` processed and 0 failed. These Tokio features (`process`, `time`) are dev-dependencies only, so the proxy binary does not include them.
+- **Why:**
+  - These are the exact tools in the phase goal. A Rust driver (tokio-postgres) comes in step 8 for the extended protocol.
+  - A fixed count gives the same work and an exact expected total on every run. A fixed time (`-T 10`) does not.
+  - **The time limit is required, and we found that by testing.** When we broke the proxy on purpose (only copy app to Postgres), psql waited forever for the server's reply, and the test hung for 60 s until an outer `timeout` killed it. With the limit, the same break fails both tests in 20 s, and no `psql` or `pgbench` process is left behind.
+- **Changed from the plan:** the plan used blocking `std::process::Command` with a multi-thread test runtime, so the proxy could keep running while the test thread blocked. The std version has no way to time out a child process. The async version can, and it does not block, so the default test runtime is enough.
+- **Rejected:**
+  - `PGCONNECT_TIMEOUT` only (tried first): it fixed the hang in this break, because the reply was lost during login. It does not cover a reply lost *after* login, which is exactly what a step 5 framing bug would do.
+  - Blocking std process plus multi-thread runtime: no timeout, so a broken proxy hangs the suite.
+  - Assert only on the exit code: pgbench can exit 0 with fewer transactions than asked in some failure modes, so we check its numbers.
+- **Learn:** A test for a network relay must have a time limit. "Lost bytes" never shows up as an error; it shows up as waiting forever. Break the code on purpose once to prove the test can fail.

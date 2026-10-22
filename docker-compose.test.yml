@@ -1,0 +1,9 @@
+# Test Postgres for `cargo test`. A test database only: never point interLeave at production.
+# Port 55432 on the host, so it does not clash with a local Postgres on 5432.
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "127.0.0.1:55432:5432"
