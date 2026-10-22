@@ -37,7 +37,7 @@ Settled decisions (argue against them per section 3 if they are wrong, but do no
 - Name tradeoffs on both sides, then recommend. Do not pick silently.
 - Let me take part in architecture and important design decisions.
 - Wait for my go. Then write the code. Implement aggressively; do not make me type code or boilerplate for learning's sake.
-- Verify against the step's stated check. Then commit and open a PR. Then the next step.
+- Verify against the step's stated check. Then commit. Then the next step. Open a PR only when a major phase is done (section 4).
 - If an explanation is too big to hold in my head at once, the step is too big. Split it.
 
 Section 7 covers *how* to explain. This section is about *when*.
@@ -103,8 +103,8 @@ Section 7 covers *how* to explain. This section is about *when*.
   3. [Step] → verify: [check]
   ```
 - Strong success criteria let you loop alone. Weak criteria ("make it work") need constant questions.
-- Commit often: one commit per verified step. The message says *why*, not only what.
-- One PR per chunk of work (for example "passthrough proxy + trace"), not per step. Put the step commits on one branch. Never commit directly to `main`. The PR description explains the why, the design decisions (with their `DECISIONS.md` numbers), and how each step was verified.
+- **Commit often.** At least one commit per verified step, and smaller commits are fine. Push after each commit so no work is lost. The message says *why*, not only what.
+- **Open PRs only after each major phase**, not for every change. A phase is one item of the build plan in `PROJECT.md` (for example "passthrough proxy + trace"). Put all the phase's commits on one branch. Never commit directly to `main`. The PR description explains the why, the design decisions (with their `DECISIONS.md` numbers), and how each step was verified.
 - Never batch several steps into one turn, even when each is small.
 
 ## 5. Simplicity first
