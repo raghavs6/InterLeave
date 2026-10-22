@@ -262,3 +262,57 @@ Rules (also in `AGENTS.md`, section 2):
   - Parse messages first, relay later: nothing to test the parser against.
   - A `rust-toolchain.toml` pin: any recent stable Rust works now. CI can pin later.
 - **Learn:** Order steps so that each one has a check that already works. Build the test path before the clever part.
+
+## D-021: Add Tokio with only the features we use
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** Add `tokio` 1.x with the features `rt-multi-thread`, `macros`, `net` and `io-util`.
+- **Why:** Tokio runs many waiting connections on a few OS threads (approved in D-006). Its features are opt-in parts: `rt-multi-thread` is the runtime, `macros` gives `#[tokio::main]`, `net` gives TCP sockets, `io-util` gives `copy_bidirectional`. Listing them shows exactly what we depend on.
+- **Rejected:**
+  - `features = ["full"]`: works, but compiles parts we do not use and hides our real dependencies.
+  - The single-thread runtime: fine for tests, but `pgbench -c 8` and later the gate benefit from more than one thread.
+- **Learn:** A Tokio *task* is like a goroutine. `.await` marks every point where a task can pause. In Rust you see every pause point in the code, which matters for the gate: the gate is one deliberate `.await`.
+
+## D-022: One upstream connection for each app connection, no pool
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** For each app connection, the proxy opens exactly one new connection to Postgres. It never shares or reuses server connections.
+- **Why:** A Postgres transaction lives on one server connection. The gate must hold one transaction. If the proxy pooled connections (like PgBouncer), one app transaction could be split across server connections, and the gate could not hold it cleanly. One to one also means one app connection maps to one server pid, which `pg_blocking_pids` needs (D-007).
+- **Rejected:**
+  - A connection pool in the proxy: faster for production apps, but wrong for a test tool whose job is to hold one transaction, and a lot of code.
+- **Learn:** Pick the simplest mapping that keeps the unit you control (here, a transaction) in one place.
+
+## D-023: One task per connection, using copy_bidirectional for now
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** The accept loop starts one Tokio task per app connection. The task connects upstream and calls `tokio::io::copy_bidirectional`, which copies both directions until both sides close.
+- **Why:** It is one line instead of about 30, and it handles half-close correctly (when one side stops sending, it shuts down that direction on the other side and keeps copying the other way). Step 5 (framing) replaces it with our own loop, because that is where we start to read messages.
+- **Rejected:**
+  - Two tasks per connection, one per direction: more code, and we must join them and stop one when the other fails.
+  - One OS thread per connection: works for 8 clients, but the gate holds connections that wait a long time, and tasks make waiting cheap.
+- **Learn:** Use the library helper until you need control it does not give. Then replace it, not before.
+
+## D-024: Turn off Nagle's algorithm on both sockets
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** The proxy calls `set_nodelay(true)` (TCP_NODELAY) on the client socket and the upstream socket.
+- **Why:** Nagle's algorithm makes the OS hold small writes for a moment to send them together. Postgres messages are small, and the client waits for each answer, so holding only adds delay. Postgres itself sets TCP_NODELAY on every accepted socket. We checked this with `strace` on the postmaster during a `psql` connect: `setsockopt(9, SOL_TCP, TCP_NODELAY, [1], 4) = 0`. A Python check showed that a fresh socket has it off by default (`0`), so we must set it ourselves.
+- **Rejected:**
+  - The OS default (Nagle on): simpler, but it adds delay that Postgres does not have, which would distort the overhead numbers in phase 9.
+- **Learn:** A proxy should copy the socket options of the thing it stands in for. Otherwise you measure your own settings, not your own code.
+
+## D-025: A failed connection ends only itself; errors go to stderr; shutdown waits for step 9
+
+- **Date:** 2026-10-22
+- **Status:** Accepted
+- **Decision:** If one connection fails (for example, Postgres refuses it), its task prints the error to stderr with `eprintln!` and ends. A failed `accept` is printed and the loop continues. Spawned tasks have no stop signal yet; Ctrl-C ends the process and the OS closes all sockets.
+- **Why:** One bad client must not stop the proxy for the other clients. `eprintln!` is enough to see errors now. The missing stop signal is a known, temporary gap against the AGENTS.md task rule; step 9 adds a real shutdown and tests for it.
+- **Rejected:**
+  - Return the error and stop the proxy: one bad connection would kill all the others.
+  - The `tracing` crate now: the standard structured logger for Tokio, and we will likely want it, but it is a new crate and step 2 does not need it.
+  - A cancellation token now: correct, but a second new idea in this step. Step 9 is about shutdown alone.
+- **Learn:** Isolate failures at the smallest unit that makes sense (here, one connection). Write down a known gap so that it gets closed on purpose.
