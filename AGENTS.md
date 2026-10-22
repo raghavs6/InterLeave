@@ -104,7 +104,12 @@ Section 7 covers *how* to explain. This section is about *when*.
   ```
 - Strong success criteria let you loop alone. Weak criteria ("make it work") need constant questions.
 - **Commit often.** At least one commit per verified step, and smaller commits are fine. Push after each commit so no work is lost. The message says *why*, not only what.
-- **Open PRs only after each major phase**, not for every change. A phase is one item of the build plan in `PROJECT.md` (for example "passthrough proxy + trace"). Put all the phase's commits on one branch. Never commit directly to `main`. The PR description explains the why, the design decisions (with their `DECISIONS.md` numbers), and how each step was verified.
+- **Every commit lists me as a co-author.** End every commit message with this trailer line, after a blank line and next to any other trailers:
+  ```
+  Co-Authored-By: Raghav <206020275+raghavs6@users.noreply.github.com>
+  ```
+- **One branch per major phase.** A phase is one item of the build plan in `PROJECT.md`. Name the branch `phase-N-short-name` (for example `phase-1-proxy`) and start it from the latest `main`. All the phase's commits go on that branch. Only one agent or thread commits to a phase branch at a time. Never commit directly to `main`.
+- **Open PRs only after each major phase**, not for every change. Open one PR from the phase branch when the phase is done. The PR description explains the why, the design decisions (with their `DECISIONS.md` numbers), and how each step was verified.
 - Never batch several steps into one turn, even when each is small.
 
 ## 5. Simplicity first
