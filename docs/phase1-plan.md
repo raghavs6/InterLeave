@@ -157,3 +157,38 @@ D-021 (Tokio and its features), D-022 (1-to-1 connections, no pool), D-023 (task
 - `pgbench -i`, then `pgbench -c 8 -j 2 -T 10` through the proxy: 15,960 transactions, 0 failed.
 - With upstream down, each client got "server closed the connection", the proxy printed `Connection refused`, and it kept running.
 - One unbenchmarked side note: in a debug build, one 10-second run had 5.0 ms average latency through the proxy and 3.3 ms direct. That is one run, not a finding (AGENTS.md: 5 runs, release build). Phase 9 measures overhead properly.
+
+## Step 3 in detail: test harness with real Postgres
+
+**What it does.** `cargo test` starts the proxy inside the test, points it at a real Postgres, and runs step 2's checks automatically: `psql -c 'SELECT 1'` and `pgbench -c 8` through the proxy.
+
+**Why it matters.** In step 2, I ran the checks by hand. From step 4 on, every change touches the bytes, and a hand check is easy to forget. With this step, every later step gets the same check for free.
+
+### Decisions in step 3
+
+**A. Where the test Postgres comes from: an already-running Postgres, named by an env var `INTERLEAVE_TEST_PG` (for example `postgres://postgres@127.0.0.1:5432/postgres`).** The test fails with a clear message if the var is missing.
+- On your laptop: one `docker compose up -d` with a small `docker-compose.yml` that I add (Postgres 16).
+- In GitHub Actions later: a `services: postgres` block, which is Docker on the runner. A matrix can run Postgres 16, 17 and 18.
+- In this cloud machine (no Docker): I start a local Postgres 16 by hand, the same way I did for step 2.
+- Rejected: **testcontainers** (the test starts a Docker container itself). It is the nicest on a laptop, but it cannot run here (no Docker), and it adds a crate.
+- Rejected: **the test runs `initdb` and `pg_ctl` itself** (a fresh Postgres per run, no Docker). It works on Linux CI, but it needs Postgres server binaries on every machine (on a Mac, `brew install postgresql@16`), and `initdb` refuses to run as root, which breaks in containers like this one.
+- Rejected: **skip the test when the var is missing.** A skipped test looks green. We would think the proxy works when nothing ran.
+
+**B. The test starts the proxy on port 0.** Port 0 means "OS, pick any free port". Then two tests never fight over 6432. For this, I split `run_proxy` into two parts: `bind` (open the port) and `serve` (accept and relay). The test calls `bind` first, asks the OS which port it got, then starts `serve` in a task. `main` still calls both, so the CLI does not change.
+
+**C. The test runs the real `psql` and `pgbench` programs as child processes.** It does not use a Rust Postgres client yet.
+- Why: these are the exact tools in the phase goal. A real Rust driver (tokio-postgres) comes in step 8 for the extended protocol.
+- Cost: the machine that runs `cargo test` needs the Postgres *client* tools (`psql`, `pgbench`) on its PATH. On a Mac: `brew install libpq`. On Ubuntu CI they are already installed.
+
+**D. pgbench runs a fixed count (`-t 50` per client), not a fixed time (`-T 10`).** A count gives the same work on every run and an exact expected number (8 × 50 = 400 transactions). A time gives a different count each run and makes the test slower.
+
+**E. The test uses `#[tokio::test(flavor = "multi_thread")]`.** Running `psql` blocks the test's own thread while it waits. With the multi-thread runtime, the proxy's tasks keep running on the other threads. With the default single-thread test runtime, the proxy would freeze while the test waits for `psql`, and the test would hang.
+
+### Step 3 check
+1. With `INTERLEAVE_TEST_PG` set, `cargo test` runs the two end-to-end tests and they pass.
+2. Without it, the test fails with a message that says how to set it.
+3. I break the relay on purpose (drop the server-to-client copy) and confirm that the test fails. Then I undo it. This proves the test can catch a broken proxy.
+4. fmt, clippy, test clean.
+
+### DECISIONS.md entries this step adds
+D-026 (test Postgres from an env var, not testcontainers), D-027 (bind/serve split and port 0), D-028 (real psql and pgbench as child processes, fixed transaction count).
