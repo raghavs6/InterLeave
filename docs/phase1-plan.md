@@ -8,8 +8,9 @@ We build it in small steps. Each step adds one new thing. After each step, I sto
 
 | Word | Meaning |
 |---|---|
-| Crate | One Rust package. It builds to a library or a program. |
-| Workspace | A group of crates that build together and share one `Cargo.lock`. |
+| Package | One folder with a `Cargo.toml`. It holds at most one library crate and any number of program crates. |
+| Crate | One unit the compiler builds: a library (`lib.rs`) or a program (`main.rs`). |
+| Workspace | A group of packages that build together and share one `Cargo.lock`. |
 | Relay | Code that copies bytes from one socket to another, in both directions. |
 | Frame | One complete Postgres message: a 1-byte type, a 4-byte length, then the body. |
 | Startup phase | The first messages on a new connection, before the first query. They have no type byte. |
