@@ -117,11 +117,15 @@ Build the thinnest path from end to end first. Then make each part smarter.
 
 **Pivot signal:** if after week two the extended query protocol takes all the time, Lockstep (Postgres migration rehearsal) reuses most of the Postgres tooling and is the backup plan.
 
-## Source documents
+## Research this builds on
 
-- Problem and idea: "interLeave: The Problem, the Idea, and How You Use It" (https://claude.ai/artifact/1BhoQ63r9gQnSGHJCMNQvr)
-- Design and tech stack: "interLeave: design and tech stack" (https://claude.ai/artifact/4dDwceX3JiCBUUwMygQqmo)
-- Original idea ranking: `ideas/systems-product-ideas.md` in the project files (Idea 1, "Racehound", and section 6)
+interLeave turns the ideas of one research paper into a product a team can install.
+
+- Todd Warszawski and Peter Bailis. **"ACIDRain: Concurrency-Related Attacks on Database-Backed Web Applications."** In *Proceedings of the 2017 ACM International Conference on Management of Data (SIGMOD '17)*. ACM, 2017. https://doi.org/10.1145/3035918.3064037
+
+What the paper did: it showed that many web apps break their own rules when two requests run at the same time, because they check in app code and then write. It looked at SQL logs to find these risky spots, and found real bugs in popular open-source shop apps.
+
+What interLeave adds: the paper finds risky spots, but it does not force the bad order on every run, and it is a research prototype. interLeave holds one transaction at the wire protocol (the gate), proves each bug with a broken invariant, and runs in CI.
 
 ## Open questions
 
