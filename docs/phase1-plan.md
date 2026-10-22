@@ -192,3 +192,10 @@ D-021 (Tokio and its features), D-022 (1-to-1 connections, no pool), D-023 (task
 
 ### DECISIONS.md entries this step adds
 D-026 (test Postgres from an env var, not testcontainers), D-027 (bind/serve split and port 0), D-028 (real psql and pgbench as child processes, fixed transaction count).
+
+### Step 3 result (2026-10-22)
+- With `INTERLEAVE_TEST_PG=127.0.0.1:55432 PGUSER=postgres`, `cargo test` runs `psql_select_1` and `pgbench_8_clients` (400/400 transactions, 0 failed) in about 0.5 s.
+- Without the var, the tests fail with the setup message.
+- Broken on purpose (only app to Postgres copied): the first version **hung**, because psql waited forever for a reply. So the tests now run the clients with a 20 s time limit (D-028). Broken again: both tests fail in 20 s, no leftover processes. Then the relay was restored.
+- Two changes from the design above: the env var is `host:port` plus the standard `PGUSER`/`PGPASSWORD` vars, not a URL (D-026); and the clients run as async child processes, so the multi-thread test runtime (decision E) is no longer needed (D-028).
+- Not verified here: `docker-compose.test.yml`, because this machine has no Docker.

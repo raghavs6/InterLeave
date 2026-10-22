@@ -5,7 +5,10 @@ use interleave::{Cli, Command};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Proxy(args) => interleave::run_proxy(args.listen, args.upstream).await?,
+        Command::Proxy(args) => {
+            let listener = interleave::bind(args.listen).await?;
+            interleave::serve(listener, args.upstream).await?;
+        }
     }
     Ok(())
 }
