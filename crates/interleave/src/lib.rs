@@ -1,4 +1,4 @@
-//! InterLeave: a Postgres proxy that finds race bugs in web backends.
+//! interLeave: a Postgres proxy that finds race bugs in web backends.
 //!
 //! The proxy logic lives in this library so that tests in `tests/` can call it.
 //! `main.rs` only parses flags and calls into here.
