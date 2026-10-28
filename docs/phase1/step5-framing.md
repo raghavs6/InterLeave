@@ -80,3 +80,10 @@ loop:
 
 ## DECISIONS.md entries this step adds
 D-034 (frame both directions), D-035 (stream bodies, no whole-message buffers), D-036 (write each frame at once, measure later), D-037 (`try_join!` of two loops in one task), D-038 (generic frame loop for in-memory tests).
+
+## Step 5 result (2026-10-28)
+- **Hex dump.** `strace` on psql showed the Query it sends: `51 00 00 00 0d 53 45 4c 45 43 54 20 31 00`, the same as the example above. A unit test checks those exact bytes.
+- **Unit tests (6, in `src/frame.rs`):** 50 random messages pass through byte for byte with reads of 1, 3, 5, 7 and 4096 bytes. Length 3 is an error and is not forwarded. A stream that ends inside a header or a body is an error. An empty stream is a clean close.
+- **End-to-end tests:** a 10 MB row and a COPY in/out round trip pass through the proxy. All earlier tests pass. With psql, pgbench (1,600/1,600) and the 10 MB row, the proxy printed no errors.
+- **Break on purpose (body length off by one): a surprise.** The 2 byte-for-byte unit tests failed, as expected. But all 6 end-to-end tests **passed**. Why: the proxy forwards bytes as they arrive, so a wrong cut does not change the bytes. Postgres still got the full query and answered. The bug showed only as an `early eof` error in the proxy's stderr, when psql closed. Lesson (D-035): framing bugs are invisible end to end. The unit tests guard them now. Step 6 adds an end-to-end guard: the SQL the proxy decodes must equal the SQL psql sent.
+- One deviation from the plan: I used `tokio::io::copy_buf`, not `tokio::io::copy`, because `copy` allocates an 8 KB buffer on every call (D-035).

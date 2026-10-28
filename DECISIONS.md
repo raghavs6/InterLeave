@@ -414,3 +414,57 @@ Rules (also in `AGENTS.md`, section 2):
   - Only accept protocol 3.0 exactly: would break Postgres 18 clients that ask for 3.2. Postgres itself answers the version question, so the proxy only needs the major version.
 - **Known gap:** a client that connects and sends nothing keeps one task waiting. Step 9 adds a startup timeout with the other timeouts.
 - **Learn:** Every length field from the network needs an upper bound before you allocate. Copy the bound from the real server, so the proxy rejects exactly what the server would.
+
+## D-034: Frame messages in both directions
+
+- **Date:** 2026-10-28
+- **Status:** Accepted
+- **Decision:** After the startup phase, the proxy cuts both byte streams (app to Postgres, and Postgres to app) into whole messages: `[type: 1 byte][length: 4 bytes][body]`. It forwards each message unchanged.
+- **Why:** The tracer needs the app's messages to find the SQL. The gate (phase 5) also needs Postgres's messages, for example ReadyForQuery (`Z`), which says a statement is done and whether a transaction is open. The format is the same in both directions, so one function runs twice.
+- **Rejected:**
+  - Frame only app to Postgres now: less work today, but the gate needs the other side soon, and the two directions would use different code.
+- **Learn:** When a protocol has one framing rule for both directions, write one loop and run it twice.
+
+## D-035: Stream message bodies through; do not hold whole messages in memory
+
+- **Date:** 2026-10-28
+- **Status:** Accepted
+- **Decision:** The frame loop reads only the 5-byte header. It then copies exactly `length - 4` body bytes with `tokio::io::copy_buf` on a `take(length - 4)` view of a buffered reader. It never puts a whole message in a `Vec`.
+- **Why:** A message can be up to 1 GB (a big row, a big COPY). Streaming uses a fixed buffer per connection (8 KB, the BufReader default), whatever the message size. `copy_buf` reuses the reader's own buffer, so there is no allocation per message. Test: a 10 MB row (`SELECT repeat('x', 10000000)`) comes through intact.
+- **Rejected:**
+  - Read each whole message into a `Vec`, then write it: simple, but memory grows with the biggest message, and big rows are delayed until fully read.
+  - `tokio::io::copy` instead of `copy_buf`: it allocates its own 8 KB buffer on every call, which means one allocation per message.
+- **Side effect we found by testing:** because bytes are forwarded as they arrive, a framing bug does not change the bytes Postgres or the app see. We broke the loop on purpose (body length off by one): all six end-to-end tests still **passed**, and only the proxy's stderr showed an `early eof` error. The unit tests caught it (2 failed). So framing correctness is guarded by the unit tests now, and by the tracer in step 6 (the traced SQL must equal the SQL sent).
+- **Learn:** A streaming relay hides boundary bugs: the bytes are right even when the cuts are wrong. Test the cuts directly, not only the bytes.
+
+## D-036: Write each message out at once; no output buffering yet
+
+- **Date:** 2026-10-28
+- **Status:** Accepted
+- **Decision:** The loop writes each header and body to the other socket right away. It does not collect messages in an output buffer.
+- **Why:** Postgres clients often wait for an answer after each message. A message stuck in an output buffer makes both sides wait forever. Writing at once is always correct.
+- **Cost:** at least two write system calls per message (header, then body). Phase 9 measures it. If it matters, we add an output buffer that flushes whenever the input side has no more bytes ready.
+- **Rejected:**
+  - Buffered output with a flush rule now: faster, but a wrong flush rule hangs connections, and it is a second new idea in this step.
+- **Learn:** First make it correct and measurable, then make it fast where the numbers say so.
+
+## D-037: Run both directions in one task with tokio::try_join!
+
+- **Date:** 2026-10-28
+- **Status:** Accepted
+- **Decision:** The connection's task splits each socket into a read half and a write half (`TcpStream::split`), wraps each read half in a `BufReader`, and runs the two frame loops with `tokio::try_join!`. When a side ends cleanly (between messages), its loop shuts down the other socket's write half and the other loop continues until its side ends too. If either loop fails, both stop and the connection closes.
+- **Why:** One task per connection keeps one clear owner (AGENTS.md). `try_join!` runs both loops at the same time inside that task, with no extra spawn. The half-close behaviour is the same as `copy_bidirectional` (D-023). `split` borrows the socket, which is fine because both halves live only inside this task.
+- **Rejected:**
+  - Two spawned tasks, one per direction: then their lifetimes must be tied together by hand.
+  - `tokio::select!` (stop at the first loop to finish): would cut off Postgres's last answer when the app closes its sending side first.
+- **Learn:** `join` waits for all futures; `select` waits for the first. A relay needs both directions to finish, so it needs join.
+
+## D-038: The frame loop is generic over the reader and writer
+
+- **Date:** 2026-10-28
+- **Status:** Accepted
+- **Decision:** `forward_frames` takes any `R: AsyncBufRead + Unpin` and `W: AsyncWrite + Unpin`, not only TCP halves.
+- **Why:** The unit tests feed bytes from memory through a `BufReader` with a tiny buffer (1, 3, 5 or 7 bytes), so headers and bodies are cut at every odd place. 50 random messages (empty, small and 100 KB bodies) must come out byte for byte. Real Postgres cannot produce these cuts on purpose. As D-035 shows, these unit tests are the only tests that catch a framing bug today. AGENTS.md says no generics for single-use code; here the second user is the test, and it is the strongest check we have. Raghav accepted the tradeoff.
+- **Rejected:**
+  - A TCP-only function tested only end to end: simpler, but end-to-end tests do not catch framing bugs (D-035).
+- **Learn:** A generic parameter is worth it when it lets you test the hard cases. `Unpin` means "this value can be moved in memory while a future uses it", which Tokio's read and write helpers need.
