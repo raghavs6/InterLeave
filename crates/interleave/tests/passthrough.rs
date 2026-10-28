@@ -51,19 +51,27 @@ async fn start_proxy() -> SocketAddr {
     addr
 }
 
-/// Run a Postgres client tool against `addr`. Fail the test with its output on error,
-/// and kill it if it runs longer than `CLIENT_TIMEOUT`.
-async fn run(tool: &str, addr: SocketAddr, args: &[&str]) -> Output {
-    let child = Command::new(tool)
-        .args(["-h", &addr.ip().to_string(), "-p", &addr.port().to_string()])
+/// Start a Postgres client tool against `addr`, with `kill_on_drop` so a timeout
+/// or a failed test never leaves it running.
+fn client(tool: &str, addr: SocketAddr, args: &[&str]) -> Command {
+    let mut cmd = Command::new(tool);
+    cmd.args(["-h", &addr.ip().to_string(), "-p", &addr.port().to_string()])
         .args(args)
-        // If the timeout fires, dropping the future kills the child process.
-        .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(CLIENT_TIMEOUT, child)
+        .kill_on_drop(true);
+    cmd
+}
+
+/// Run a client tool to the end, within `CLIENT_TIMEOUT`, and return its output.
+async fn output(tool: &str, addr: SocketAddr, args: &[&str]) -> Output {
+    tokio::time::timeout(CLIENT_TIMEOUT, client(tool, addr, args).output())
         .await
         .unwrap_or_else(|_| panic!("{tool} {args:?} took longer than {CLIENT_TIMEOUT:?}"))
-        .unwrap_or_else(|e| panic!("could not run {tool} (is it on PATH?): {e}"));
+        .unwrap_or_else(|e| panic!("could not run {tool} (is it on PATH?): {e}"))
+}
+
+/// Like `output`, and fail the test with the tool's output if it did not succeed.
+async fn run(tool: &str, addr: SocketAddr, args: &[&str]) -> Output {
+    let out = output(tool, addr, args).await;
     assert!(
         out.status.success(),
         "{tool} {args:?} failed: {}\nstdout: {}\nstderr: {}",
@@ -95,5 +103,48 @@ async fn pgbench_8_clients() {
     assert!(
         stdout.contains("number of failed transactions: 0 "),
         "pgbench reported failures:\n{stdout}"
+    );
+}
+
+#[tokio::test]
+async fn psql_sslmode_require_is_refused() {
+    let addr = start_proxy().await;
+    // sslmode=require: psql must fail, because the proxy answers N to SSLRequest.
+    let out = output("psql", addr, &["-X", "-c", "SELECT 1", "sslmode=require"]).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "psql should fail, got: {stderr}");
+    assert!(
+        stderr.contains("server does not support SSL"),
+        "unexpected psql error: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn ctrl_c_cancels_query_through_proxy() {
+    let addr = start_proxy().await;
+    let mut psql = client("psql", addr, &["-X", "-c", "SELECT pg_sleep(30)"]);
+    let child = psql
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start psql");
+    let pid = child.id().expect("running child has a pid");
+    // Give psql time to log in and send the query.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // SIGINT is what Ctrl-C sends. psql reacts by sending a CancelRequest on a new connection.
+    let kill = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .await
+        .expect("run kill");
+    assert!(kill.success());
+    // Without a working cancel, psql would sleep for 30 s and hit the timeout below.
+    let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("psql ends within 10 s after Ctrl-C")
+        .expect("wait for psql");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("canceling statement due to user request"),
+        "unexpected psql error: {stderr}"
     );
 }

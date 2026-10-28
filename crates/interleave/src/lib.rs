@@ -7,7 +7,12 @@ use std::io;
 use std::net::SocketAddr;
 
 use clap::{Args, Parser, Subcommand};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
+
+mod startup;
+
+use startup::FirstMessage;
 
 /// Command-line interface for the `interleave` program.
 #[derive(Debug, Parser)]
@@ -65,14 +70,24 @@ pub async fn serve(listener: TcpListener, upstream: SocketAddr) -> io::Result<()
     }
 }
 
-/// Open one upstream connection for this client and copy bytes both ways until both sides close.
+/// Handle the startup phase, then open one upstream connection for this client
+/// and copy bytes both ways until both sides close.
 async fn relay(mut client: TcpStream, upstream: SocketAddr) -> io::Result<()> {
-    let mut server = TcpStream::connect(upstream).await?;
     // Postgres messages are small and each one waits for an answer, so Nagle's
     // algorithm only adds delay. Postgres sets TCP_NODELAY on its side too.
     client.set_nodelay(true)?;
+    // Finish the TLS question first, so a client that only asks never costs a Postgres connection.
+    let first = startup::read_first_message(&mut client).await?;
+    let mut server = TcpStream::connect(upstream).await?;
     server.set_nodelay(true)?;
-    tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+    match first {
+        FirstMessage::Startup(bytes) => {
+            server.write_all(&bytes).await?;
+            tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+        }
+        // Postgres reads the cancel key, acts on it, and closes. Nothing comes back.
+        FirstMessage::Cancel(bytes) => server.write_all(&bytes).await?,
+    }
     Ok(())
 }
 

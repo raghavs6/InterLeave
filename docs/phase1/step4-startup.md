@@ -63,3 +63,13 @@ read first message: [length: 4 bytes][code: 4 bytes][rest]
 
 ## DECISIONS.md entries this step adds
 D-030 (decline SSL and GSS encryption in the proxy), D-031 (hand-read startup headers; pgwire decision waits for step 6), D-032 (connect upstream after the startup message; forward startup and cancel unchanged), D-033 (10,000-byte startup limit; close on direct TLS). (Renumbered from D-029 to D-032: D-029 is now the one-file-per-step decision.)
+
+## Step 4 result (2026-10-28)
+- **No Postgres needed (new `tests/startup.rs`):** SSLRequest gets exactly `N`. GSSENCRequest gets `N`. GSSENC then SSL gets `NN`. A 2 GB length and a direct TLS hello are both closed with no reply.
+- **TLS proof by hand.** I turned TLS on in the test Postgres (self-signed cert) and ran `SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()`:
+  - direct to Postgres: `t | TLSv1.3`
+  - through the old step 3 proxy: `t | TLSv1.3` (the bytes after the proxy were encrypted)
+  - through the new proxy: `f` (plain bytes, readable in steps 5 to 7)
+- **psql `sslmode=require`** through the proxy fails with "server does not support SSL", while the same psql direct to Postgres (TLS on) succeeds. So the proxy, not Postgres, answered. Note: this test only proves that when the test Postgres has TLS on; with TLS off, Postgres would also say no.
+- **Cancel:** psql runs `SELECT pg_sleep(30)`, gets SIGINT after 1 s, and prints "canceling statement due to user request". The test finishes in about 1 s.
+- Step 3 tests still pass (psql `SELECT 1`, pgbench 400/400). fmt, clippy, all 14 tests clean.
