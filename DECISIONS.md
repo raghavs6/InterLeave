@@ -357,3 +357,14 @@ Rules (also in `AGENTS.md`, section 2):
   - Blocking std process plus multi-thread runtime: no timeout, so a broken proxy hangs the suite.
   - Assert only on the exit code: pgbench can exit 0 with fewer transactions than asked in some failure modes, so we check its numbers.
 - **Learn:** A test for a network relay must have a time limit. "Lost bytes" never shows up as an error; it shows up as waiting forever. Break the code on purpose once to prove the test can fail.
+
+## D-029: One design file per step
+
+- **Date:** 2026-10-28
+- **Status:** Accepted
+- **Decision:** Each build step gets its own Markdown file, for example `docs/phase1/step4-startup.md`. The file holds the step's design (written before the code, for sign-off) and its result after the build. `docs/phase1-plan.md` is now only the index: the phase goal, the word list, the step list, and links to the step files. Steps 1 to 4, which were sections of the plan file, moved into their own files with no change to their content.
+- **Why:** Raghav asked for it. One file per step is easier to read and review one at a time, a link can point at exactly one step, and the plan file no longer grows with every step. It also matches the `docs/stepN-...` idea in AGENTS.md section 10.
+- **Rejected:**
+  - Keep one growing plan file: it was already about 270 lines after four steps, and each new step was buried at the bottom.
+  - Put each step in its PR or commit message only: hard to find later, and design text belongs next to the code.
+- **Learn:** Give each unit of review its own file. A document that only grows becomes hard to read and hard to link to.
