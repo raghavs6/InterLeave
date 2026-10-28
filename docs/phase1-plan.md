@@ -44,4 +44,5 @@ Why this order:
 - Step 3: [test harness with real Postgres](phase1/step3-test-harness.md)
 - Step 4: [startup phase (answer `N` to SSLRequest)](phase1/step4-startup.md)
 - Step 5: [message framing](phase1/step5-framing.md)
-- Steps 6 to 10: a new file each, added when the step is designed.
+- Step 6: [decode statements (Query and Parse)](phase1/step6-decode.md)
+- Steps 7 to 10: a new file each, added when the step is designed.
