@@ -368,3 +368,49 @@ Rules (also in `AGENTS.md`, section 2):
   - Keep one growing plan file: it was already about 270 lines after four steps, and each new step was buried at the bottom.
   - Put each step in its PR or commit message only: hard to find later, and design text belongs next to the code.
 - **Learn:** Give each unit of review its own file. A document that only grows becomes hard to read and hard to link to.
+
+## D-030: The proxy declines TLS and GSS encryption itself
+
+- **Date:** 2026-10-28
+- **Status:** Accepted
+- **Decision:** When a client sends SSLRequest (code 80877103) or GSSENCRequest (code 80877104), the proxy answers the single byte `N` itself and waits for the client's next startup message. It never forwards these requests to Postgres.
+- **Why:** If Postgres answered `S`, the rest of the connection would be encrypted end to end, and the proxy could never read the SQL. The brief already settles "MVP declines TLS". We checked it on real Postgres 16 with TLS turned on: `pg_stat_ssl` showed `ssl = t` (TLSv1.3) for a direct connection, `t` through the old step 3 proxy, and `f` through the new proxy.
+- **Rejected:**
+  - Only handle SSLRequest: libpq sends GSSENCRequest first when the machine has Kerberos tickets, and those clients would break.
+  - Terminate TLS in the proxy (accept TLS from the app, open TLS to Postgres): needs certificates and a TLS crate. Out of scope for the MVP, which runs on localhost or in CI.
+- **Learn:** A proxy that must read traffic has to own the encryption decision. Look for the point in the protocol where the two sides agree on encryption, and answer it yourself.
+
+## D-031: Read the startup headers by hand; decide on pgwire in step 6
+
+- **Date:** 2026-10-28
+- **Status:** Accepted
+- **Decision:** The startup phase is read with `read_exact` and named constants in `src/startup.rs` (about 70 lines). We do not add the `pgwire` crate in this step.
+- **Why:** A startup header is two big-endian `u32` values: length and code. Plain code is easy to read and shows the protocol directly. `pgwire` is built to write Postgres *servers*; we would use a tiny part of it here. Step 6 decodes real messages (Query, Parse), where a library can save real work, so the decision waits until then.
+- **Rejected:**
+  - `pgwire` now: a large dependency before it pays off.
+- **Learn:** Hand-code a format when it is a few fixed fields. Reach for a library when the format has many message types and edge cases.
+
+## D-032: Connect upstream after the first real message; forward it unchanged
+
+- **Date:** 2026-10-28
+- **Status:** Accepted
+- **Decision:** The proxy connects to Postgres only after the client sends its StartupMessage or CancelRequest. It forwards that message byte-for-byte. A StartupMessage is followed by the step 2 byte copy. A CancelRequest is written to Postgres, and then the connection ends.
+- **Why:**
+  - A client that only asks about TLS and leaves never costs a Postgres connection. Also, the encryption tests need no Postgres at all.
+  - Cancel needs no extra code. The proxy uses one Postgres connection per app connection (D-022) and passes BackendKeyData through unchanged, so the cancel key the app holds is the real server's key. Test: psql runs `SELECT pg_sleep(30)`, gets SIGINT (what Ctrl-C sends) after 1 s, and prints "canceling statement due to user request" well within 10 s.
+- **Rejected:**
+  - Connect upstream first (as in step 2): wastes a Postgres connection on clients that leave during the TLS question.
+  - Parse the user and database from the StartupMessage now: nothing uses them yet. The tracer may in step 7.
+- **Learn:** Do the cheap local work before you open expensive resources. And when you forward a message unchanged, any feature that depends on it (here, cancel keys) keeps working for free.
+
+## D-033: Limit startup messages to 10,000 bytes; close on direct TLS or unknown codes
+
+- **Date:** 2026-10-28
+- **Status:** Accepted
+- **Decision:** A startup message must be 8 to 10,000 bytes long, the same limit as Postgres (`MAX_STARTUP_PACKET_LENGTH`). A CancelRequest must be exactly 16 bytes. If the first byte is `0x16` (a TLS hello sent directly, Postgres 17 `sslnegotiation=direct`), or the code is unknown, the proxy prints an error and closes. A StartupMessage is any code whose major version (`code >> 16`) is 3, so protocol 3.0 and 3.2 (Postgres 18) both pass.
+- **Why:** The length comes from the network, so it cannot be trusted. Without a limit, a length of 2 GB would make the proxy try to allocate 2 GB. Tests send a 2 GB length and a TLS hello, and the proxy closes both with no reply.
+- **Rejected:**
+  - No limit: one bad client could exhaust memory.
+  - Only accept protocol 3.0 exactly: would break Postgres 18 clients that ask for 3.2. Postgres itself answers the version question, so the proxy only needs the major version.
+- **Known gap:** a client that connects and sends nothing keeps one task waiting. Step 9 adds a startup timeout with the other timeouts.
+- **Learn:** Every length field from the network needs an upper bound before you allocate. Copy the bound from the real server, so the proxy rejects exactly what the server would.
