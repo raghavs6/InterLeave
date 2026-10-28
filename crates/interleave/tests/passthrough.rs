@@ -148,3 +148,55 @@ async fn ctrl_c_cancels_query_through_proxy() {
         "unexpected psql error: {stderr}"
     );
 }
+
+#[tokio::test]
+async fn ten_megabyte_row() {
+    let addr = start_proxy().await;
+    // One DataRow message of about 10 MB: its body is streamed through in pieces.
+    let out = run(
+        "psql",
+        addr,
+        &["-X", "-tA", "-c", "SELECT repeat('x', 10000000)"],
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.trim_end().len(), 10_000_000);
+    assert!(stdout.trim_end().bytes().all(|b| b == b'x'));
+}
+
+#[tokio::test]
+async fn copy_in_and_out_round_trip() {
+    let addr = start_proxy().await;
+    // COPY FROM STDIN sends CopyData messages app -> Postgres; COPY TO STDOUT sends
+    // them Postgres -> app. Both must survive framing unchanged.
+    let script = "\
+        DROP TABLE IF EXISTS il_copy_test;\n\
+        CREATE TABLE il_copy_test (n int, s text);\n\
+        COPY il_copy_test FROM STDIN;\n\
+        1\tone\n\
+        2\ttwo\n\
+        3\tthree\n\
+        \\.\n\
+        COPY il_copy_test TO STDOUT;\n\
+        DROP TABLE il_copy_test;\n";
+    let mut psql = client("psql", addr, &["-X", "-q", "-v", "ON_ERROR_STOP=1"]);
+    let mut child = psql
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("start psql");
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, script.as_bytes())
+        .await
+        .expect("write script to psql");
+    drop(stdin); // end of input: psql runs the script and exits
+    let out = tokio::time::timeout(CLIENT_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("psql finishes in time")
+        .expect("wait for psql");
+    assert!(out.status.success(), "psql failed: {out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "1\tone\n2\ttwo\n3\tthree\n"
+    );
+}

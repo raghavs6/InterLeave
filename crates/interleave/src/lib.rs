@@ -7,9 +7,10 @@ use std::io;
 use std::net::SocketAddr;
 
 use clap::{Args, Parser, Subcommand};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+mod frame;
 mod startup;
 
 use startup::FirstMessage;
@@ -71,7 +72,7 @@ pub async fn serve(listener: TcpListener, upstream: SocketAddr) -> io::Result<()
 }
 
 /// Handle the startup phase, then open one upstream connection for this client
-/// and copy bytes both ways until both sides close.
+/// and forward whole messages both ways until both sides close.
 async fn relay(mut client: TcpStream, upstream: SocketAddr) -> io::Result<()> {
     // Postgres messages are small and each one waits for an answer, so Nagle's
     // algorithm only adds delay. Postgres sets TCP_NODELAY on its side too.
@@ -83,7 +84,15 @@ async fn relay(mut client: TcpStream, upstream: SocketAddr) -> io::Result<()> {
     match first {
         FirstMessage::Startup(bytes) => {
             server.write_all(&bytes).await?;
-            tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+            // Two frame loops, one per direction, in this one task (D-037).
+            let (client_read, mut client_write) = client.split();
+            let (server_read, mut server_write) = server.split();
+            let mut client_read = BufReader::new(client_read);
+            let mut server_read = BufReader::new(server_read);
+            tokio::try_join!(
+                frame::forward_frames(&mut client_read, &mut server_write),
+                frame::forward_frames(&mut server_read, &mut client_write),
+            )?;
         }
         // Postgres reads the cancel key, acts on it, and closes. Nothing comes back.
         FirstMessage::Cancel(bytes) => server.write_all(&bytes).await?,
