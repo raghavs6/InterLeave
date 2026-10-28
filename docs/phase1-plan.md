@@ -43,4 +43,5 @@ Why this order:
 - Step 2: [raw byte relay (Tokio)](phase1/step2-raw-relay.md)
 - Step 3: [test harness with real Postgres](phase1/step3-test-harness.md)
 - Step 4: [startup phase (answer `N` to SSLRequest)](phase1/step4-startup.md)
-- Steps 5 to 10: a new file each, added when the step is designed.
+- Step 5: [message framing](phase1/step5-framing.md)
+- Steps 6 to 10: a new file each, added when the step is designed.
