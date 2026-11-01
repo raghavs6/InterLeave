@@ -45,9 +45,11 @@ Sync    'S'  end of this batch
 **D. Ignore Close (`C`) messages for now.** Close removes a statement or portal. If we ignore it, an old entry stays in the table until it is replaced. That costs a little memory and never gives a wrong SQL: Postgres refuses to run a closed portal, and a new Bind with the same name replaces the entry.
 - Rejected: handle Close now. Correct but more code for no visible change. Revisit if memory grows in long runs.
 
-**E. A simple Query also clears the unnamed statement and portal.** Postgres does this (a Query destroys the unnamed statement and portal). If we kept them, a later Execute of `""` without a new Bind would report old SQL. Postgres would reject that Execute anyway, so this is only to stay exact. I will check this claim against the docs before I build it.
+**E. A simple Query also clears the unnamed statement and portal.** Postgres does this. The docs say: "a simple Query message also destroys the unnamed statement" and "a simple Query message also destroys the unnamed portal" (https://www.postgresql.org/docs/16/protocol-flow.html, section 55.2.3). If we kept them, a later Execute of `""` without a new Bind would report old SQL. Postgres would reject that Execute anyway, so this only keeps us exact.
+- The same section says "Named prepared statements must be explicitly closed before they can be redefined by another Parse message". So an app that reuses a name sends Close, then Parse, and our "replace on Parse" rule (A) gives the right SQL even though we ignore Close (D).
+- It also says an unnamed portal "is destroyed at the end of the transaction". We do not track transactions yet, and Postgres rejects an Execute of a destroyed portal, so a stale entry can never be reported.
 
-**F. A missing name (Execute of a portal we never saw) prints a note, not an error.** For example, the app made the portal before... it cannot, because the proxy sees every message from the start. So this means a bug in our tracking or a bad app message. A note makes it visible without closing the connection (D-042).
+**F. A missing name (Execute of a portal we never saw) prints a note, not an error.** The proxy sees every message from the start of the connection, so a correct app never causes this. It means a bug in our tracking, or a bad app message that Postgres will reject. A note makes it visible without closing the connection (D-042).
 
 **G. Output stays on stderr in this step.** `conn 5: Execute "P_1": SELECT abalance ...`. Parse lines stop printing (they are not runs). Query lines stay. Step 8 sends these same events to `trace.jsonl`.
 
