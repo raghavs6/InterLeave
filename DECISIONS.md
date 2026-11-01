@@ -474,7 +474,7 @@ Rules (also in `AGENTS.md`, section 2):
 - **Date:** 2026-11-01
 - **Status:** Accepted
 - **Supersedes:** the `pgwire` part of D-006.
-- **Decision:** InterLeave decodes Postgres protocol messages with its own small functions in `src/decode.rs`. Every field is length-checked, and a bad message returns an error. We do not use the `pgwire` crate. AGENTS.md and PROJECT.md now say so in their stack lines.
+- **Decision:** interLeave decodes Postgres protocol messages with its own small functions in `src/decode.rs`. Every field is length-checked, and a bad message returns an error. We do not use the `pgwire` crate. AGENTS.md and PROJECT.md now say so in their stack lines.
 - **Why:** Before choosing, we tested `pgwire` 0.42.1 (default features off) on three inputs. A valid Query decoded fine. A non-UTF-8 byte became `�`, which is acceptable. But a Parse cut short (no parameter count) **panicked**: `advance out of bounds: the len is 0 but advancing by 2`, because its decoder calls `buf.get_u16()` with no length check. Our bytes come from the network, and AGENTS.md forbids panics on network bytes. To use `pgwire` safely we would check every length before each call, which is the same work as decoding by hand. Hand decoding of Query and Parse is about 40 lines, and a unit test cuts each test message at every byte and expects an error, not a panic. Raghav chose this option on 2026-10-29.
 - **Rejected:**
   - `pgwire` with our own length checks first: the same work, plus 26 crates, plus a copy into its `BytesMut` buffer type, and we still depend on it never panicking elsewhere.
