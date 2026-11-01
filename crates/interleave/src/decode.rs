@@ -1,4 +1,4 @@
-//! Decode the SQL text out of Query and Parse messages, by hand (D-039).
+//! Decode the app messages that carry or run SQL, by hand (D-039).
 //!
 //! The bytes come from the network, so every field is length-checked and a bad
 //! message returns an error, never a panic. Formats, from
@@ -7,35 +7,45 @@
 //! ```text
 //! Query  'Q' [len] [SQL]\0
 //! Parse  'P' [len] [statement name]\0 [SQL]\0 [count: i16] [count x type oid: i32]
+//! Bind   'B' [len] [portal name]\0 [statement name]\0 [parameter formats and values ...]
+//! Execute 'E' [len] [portal name]\0 [max rows: i32]
 //! ```
 
 /// Message type byte of a simple Query.
 pub const QUERY: u8 = b'Q';
 /// Message type byte of a Parse (extended query protocol).
 pub const PARSE: u8 = b'P';
-/// Bigger Query or Parse bodies are forwarded but not decoded, so one message
-/// cannot make the proxy hold up to 1 GB (D-041).
+/// Message type byte of a Bind: a portal = a prepared statement plus its values.
+pub const BIND: u8 = b'B';
+/// Message type byte of an Execute: run a portal.
+pub const EXECUTE: u8 = b'E';
+/// Bigger bodies are forwarded but not decoded, so one message cannot make the
+/// proxy hold up to 1 GB (D-041).
 pub const MAX_DECODE_BODY: u64 = 16 * 1024 * 1024;
 
-/// A statement the app sent, as decoded from one message.
+/// One app message that carries or runs SQL, as decoded.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Statement {
+pub enum AppMessage {
     /// A simple Query: the SQL runs now.
     Query { sql: String },
     /// A Parse: the SQL is prepared under `name` ("" is the unnamed statement).
     Parse { name: String, sql: String },
+    /// A Bind: portal `portal` is made from prepared statement `statement`.
+    Bind { portal: String, statement: String },
+    /// An Execute: portal `portal` runs.
+    Execute { portal: String },
 }
 
-/// Should the frame loop buffer and decode this app message?
-pub fn wanted(kind: u8, body_len: u64) -> bool {
-    (kind == QUERY || kind == PARSE) && body_len <= MAX_DECODE_BODY
+/// Is this an app message type that the proxy decodes (of any size)?
+pub fn is_tracked(kind: u8) -> bool {
+    matches!(kind, QUERY | PARSE | BIND | EXECUTE)
 }
 
-/// Decode a Query or Parse body (the bytes after the 5-byte header).
-pub fn decode(kind: u8, body: &[u8]) -> Result<Statement, String> {
+/// Decode a Query, Parse, Bind or Execute body (the bytes after the 5-byte header).
+pub fn decode(kind: u8, body: &[u8]) -> Result<AppMessage, String> {
     let mut rest = body;
-    let statement = match kind {
-        QUERY => Statement::Query {
+    let message = match kind {
+        QUERY => AppMessage::Query {
             sql: cstring(&mut rest)?,
         },
         PARSE => {
@@ -52,15 +62,27 @@ pub fn decode(kind: u8, body: &[u8]) -> Result<Statement, String> {
                 ));
             }
             rest = &[];
-            Statement::Parse { name, sql }
+            AppMessage::Parse { name, sql }
         }
-        other => return Err(format!("not a Query or Parse: {:?}", other as char)),
+        BIND => {
+            let portal = cstring(&mut rest)?;
+            let statement = cstring(&mut rest)?;
+            // The values follow. We do not need them yet, and Postgres checks them (D-046).
+            rest = &[];
+            AppMessage::Bind { portal, statement }
+        }
+        EXECUTE => {
+            let portal = cstring(&mut rest)?;
+            take::<4>(&mut rest)?; // max rows; 0 means "all"
+            AppMessage::Execute { portal }
+        }
+        other => return Err(format!("not a tracked message: {:?}", other as char)),
     };
     // Postgres rejects extra bytes after the last field, so we do too.
     if !rest.is_empty() {
         return Err(format!("{} extra bytes after the message", rest.len()));
     }
-    Ok(statement)
+    Ok(message)
 }
 
 /// Read one zero-terminated string and move `rest` past it. Bytes that are not
@@ -106,7 +128,7 @@ mod tests {
     fn query() {
         assert_eq!(
             decode(QUERY, b"SELECT 1\0"),
-            Ok(Statement::Query {
+            Ok(AppMessage::Query {
                 sql: "SELECT 1".into()
             })
         );
@@ -117,7 +139,7 @@ mod tests {
         let body = parse_body("", "SELECT $1", &[]);
         assert_eq!(
             decode(PARSE, &body),
-            Ok(Statement::Parse {
+            Ok(AppMessage::Parse {
                 name: "".into(),
                 sql: "SELECT $1".into()
             })
@@ -130,9 +152,52 @@ mod tests {
         let body = parse_body("s1", "UPDATE t SET a = $1 WHERE b = $2", &[23, 25]);
         assert_eq!(
             decode(PARSE, &body),
-            Ok(Statement::Parse {
+            Ok(AppMessage::Parse {
                 name: "s1".into(),
                 sql: "UPDATE t SET a = $1 WHERE b = $2".into()
+            })
+        );
+    }
+
+    /// A Bind for `statement` into `portal` with one text value "42".
+    fn bind_body(portal: &str, statement: &str) -> Vec<u8> {
+        let mut b = Vec::new();
+        for name in [portal, statement] {
+            b.extend_from_slice(name.as_bytes());
+            b.push(0);
+        }
+        b.extend_from_slice(&0i16.to_be_bytes()); // parameter formats: all text
+        b.extend_from_slice(&1i16.to_be_bytes()); // one value
+        b.extend_from_slice(&2i32.to_be_bytes()); // of 2 bytes
+        b.extend_from_slice(b"42");
+        b.extend_from_slice(&0i16.to_be_bytes()); // result formats: all text
+        b
+    }
+
+    fn execute_body(portal: &str) -> Vec<u8> {
+        let mut b = portal.as_bytes().to_vec();
+        b.push(0);
+        b.extend_from_slice(&0i32.to_be_bytes());
+        b
+    }
+
+    #[test]
+    fn bind_reads_only_the_two_names() {
+        assert_eq!(
+            decode(BIND, &bind_body("", "P_1")),
+            Ok(AppMessage::Bind {
+                portal: "".into(),
+                statement: "P_1".into()
+            })
+        );
+    }
+
+    #[test]
+    fn execute() {
+        assert_eq!(
+            decode(EXECUTE, &execute_body("c1")),
+            Ok(AppMessage::Execute {
+                portal: "c1".into()
             })
         );
     }
@@ -144,6 +209,8 @@ mod tests {
             (QUERY, b"SELECT 1\0".to_vec()),
             (PARSE, parse_body("", "SELECT $1", &[])),
             (PARSE, parse_body("s1", "SELECT $1, $2", &[23, 25])),
+            (EXECUTE, execute_body("")),
+            (EXECUTE, execute_body("c1")),
         ];
         for (kind, body) in cases {
             for cut in 0..body.len() {
@@ -153,6 +220,20 @@ mod tests {
                     kind as char
                 );
             }
+        }
+    }
+
+    /// For Bind we read only the two names, so a cut inside the names is an error
+    /// and a cut after them is fine (Postgres checks the values).
+    #[test]
+    fn bind_truncation_inside_names_is_an_error() {
+        let body = bind_body("p", "s1");
+        let names_end = "p\0s1\0".len();
+        for cut in 0..names_end {
+            assert!(decode(BIND, &body[..cut]).is_err(), "cut to {cut} bytes");
+        }
+        for cut in names_end..=body.len() {
+            assert!(decode(BIND, &body[..cut]).is_ok(), "cut to {cut} bytes");
         }
     }
 
@@ -176,18 +257,19 @@ mod tests {
         // LATIN1 'é' is 0xe9, not valid UTF-8 on its own.
         assert_eq!(
             decode(QUERY, b"SELECT '\xe9'\0"),
-            Ok(Statement::Query {
+            Ok(AppMessage::Query {
                 sql: "SELECT '\u{fffd}'".into()
             })
         );
     }
 
     #[test]
-    fn only_query_and_parse_up_to_the_limit_are_wanted() {
-        assert!(wanted(QUERY, 9));
-        assert!(wanted(PARSE, MAX_DECODE_BODY));
-        assert!(!wanted(PARSE, MAX_DECODE_BODY + 1));
-        assert!(!wanted(b'B', 10)); // Bind
-        assert!(!wanted(b'D', 10)); // DataRow
+    fn tracked_types() {
+        for kind in [QUERY, PARSE, BIND, EXECUTE] {
+            assert!(is_tracked(kind));
+        }
+        assert!(!is_tracked(b'S')); // Sync
+        assert!(!is_tracked(b'D')); // Describe
+        assert!(!is_tracked(b'C')); // Close (D-046)
     }
 }

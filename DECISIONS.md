@@ -526,3 +526,46 @@ Rules (also in `AGENTS.md`, section 2):
   - The client's address and port as the id: ports are reused, so two connections in one trace could share an id.
   - The Postgres backend pid: the proxy would have to read BackendKeyData first, and a pid is also reused.
 - **Learn:** Use the simplest tool for shared state: if only one place writes it, it is not shared.
+
+## D-044: Split the old step 7 into statement tracking (7) and the tracer file (8)
+
+- **Date:** 2026-11-01
+- **Status:** Accepted
+- **Decision:** Phase 1 now has 11 steps. Step 7 follows prepared statements (Parse, Bind, Execute). Step 8 writes the runs to `trace.jsonl`. The later steps move down by one.
+- **Why:** Step 6 showed that prepared statements send their SQL once (D-040). Tracking runs and writing a file are two new things, and AGENTS.md says one new thing per step.
+- **Rejected:**
+  - Keep one step: too much to explain and check at once.
+  - Write Parse lines to the trace now and fix it later: a trace that shows a statement once when it ran 50 times would mislead the analyzer.
+- **Learn:** When a step reveals a new problem, give the problem its own step instead of growing the current one.
+
+## D-045: Track statements and portals per connection; report a run at each Execute
+
+- **Date:** 2026-11-01
+- **Status:** Accepted
+- **Decision:** Each app-to-Postgres frame loop owns a `Tracker` with two `HashMap`s: statement name to SQL (filled by Parse), and portal name to (statement name, SQL) (filled by Bind). Execute looks up its portal and reports the run. A simple Query reports itself and removes the unnamed (`""`) statement and portal. A Parse or Bind with an existing name replaces the entry. Parse no longer prints a line, because it is not a run.
+- **Why:** The analyzer needs every run, in send order. The order of Execute messages on one connection is the order the statements run. The tracker belongs to one loop in one task, so it needs no lock. The Postgres docs say a simple Query destroys the unnamed statement and portal, and a named statement must be closed before it is redefined (https://www.postgresql.org/docs/16/protocol-flow.html, section 55.2.3); "replace on the same name" matches both.
+- **Checked:** through the proxy, `pgbench -M prepared -c 1 -t 50` printed **350** Execute lines (it was 7 Parse lines in step 6), `-M extended -t 2` printed 14, and `-M simple -t 2` printed 0 Execute and 16 Query lines (14 from the transactions, 2 from pgbench's setup). No notes about unknown names.
+- **Rejected:**
+  - Report at Parse: misses repeated runs (D-040).
+  - Report when Postgres answers (CommandComplete): needs the other direction. The gate (phase 5) will need it; the trace needs send order only.
+  - One tracker shared by all connections behind a lock: statement names are per connection in Postgres, so a shared table would mix them up.
+- **Learn:** Mirror the server's own state model (here, named statements and portals per session) as closely as you need, and no further.
+
+## D-046: Read only Bind's names; ignore Close; forget names after a message we cannot read
+
+- **Date:** 2026-11-01
+- **Status:** Accepted
+- **Decision:**
+  - From Bind, decode only the portal name and the statement name (the first two C strings). Do not decode or check the parameter values that follow.
+  - Ignore Close (`C`) messages.
+  - If a Parse or Bind cannot be decoded (bad bytes, or over 16 MiB), clear every statement (for Parse) or every portal (for Bind) in that connection's tracker. An unreadable or too-big Query clears the unnamed statement and portal.
+  - A Bind of an unknown statement removes that portal name and prints a note.
+- **Why:**
+  - The trace needs which statement ran, not its values yet. Values come in text or binary formats per parameter, which is a lot of code. The analyzer may ask for values in phase 7.
+  - Ignoring Close never reports wrong SQL: Postgres refuses to run a closed portal, and a reused name is replaced on the next Parse or Bind. It only leaves small stale entries.
+  - If we cannot read a Parse or Bind, we do not know which name it set. Keeping the old entry under that name could report the **wrong** SQL later. Clearing makes a later Execute print "unknown portal" instead. A visible gap is better than a wrong trace.
+- **Rejected:**
+  - Decode Bind values now: no consumer yet.
+  - Handle Close now: more code for no visible change.
+  - Keep old entries after an unreadable Parse or Bind: risk of a wrong SQL in the trace.
+- **Learn:** When an observer loses track, it should say "I don't know" rather than guess. Clear the state that might be wrong.
