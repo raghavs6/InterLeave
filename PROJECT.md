@@ -87,7 +87,7 @@ One test run has five steps:
 4. **Release.** Release A. If B waits on a lock that A holds (seen through `pg_blocking_pids`), release A at once and record "safe".
 5. **Check and report.** Reset the database, run A then B, and B then A. If the gated result matches neither, or an invariant fails, it is a bug. Write the timeline, the SQL, and a fix.
 
-Stack: Rust (Tokio, `pgwire`, `pg_query`, `tokio-postgres`, `hyper`, `clap`, `serde`), one Cargo workspace. Python FastAPI only for the example app. Packaging: cargo-dist binaries, a Docker image, a GitHub Action.
+Stack: Rust (Tokio, hand-written protocol decoding, `pg_query`, `tokio-postgres`, `hyper`, `clap`, `serde`), one Cargo workspace. Python FastAPI only for the example app. Packaging: cargo-dist binaries, a Docker image, a GitHub Action.
 
 ## Build plan
 

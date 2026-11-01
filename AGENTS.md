@@ -20,7 +20,7 @@ Full brief: `PROJECT.md`. Every decision and its reasons: `DECISIONS.md`.
 
 Settled decisions (argue against them per section 3 if they are wrong, but do not silently change them):
 - **All Rust, one Cargo workspace.** No C++ part. Python only for the example app and a pytest helper later.
-- **Stack:** Tokio, `pgwire` crate (message types), `pg_query` crate (the real Postgres parser), `tokio-postgres` for the side connection, `hyper` for the HTTP record proxy, `clap`, `serde`. `axum` for the control API later.
+- **Stack:** Tokio, protocol messages decoded by hand with length checks (D-039, not the `pgwire` crate), `pg_query` crate (the real Postgres parser), `tokio-postgres` for the side connection, `hyper` for the HTTP record proxy, `clap`, `serde`. `axum` for the control API later.
 - **Intercept at the Postgres wire protocol.** The app changes only its database port (5432 to 6432). No app code changes, no ORM plugins.
 - **Test database only, never production.** Reset the database from a Postgres template (`CREATE DATABASE ... TEMPLATE`) before each run.
 - **The gate** holds a connection only at message boundaries, never inside a pipeline. It releases on the second read, on a lock wait seen through `pg_blocking_pids`, or on a hard timeout.

@@ -8,14 +8,32 @@ use std::io;
 
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::decode::{self, Statement};
+
+/// Which way a frame loop forwards. Only app messages carry SQL (D-040).
+#[derive(Clone, Copy, Debug)]
+pub enum Direction {
+    /// App to Postgres, on the connection with this number (D-043).
+    FromApp { conn: u64 },
+    /// Postgres to app.
+    FromServer,
+}
+
 /// Forward whole messages from `reader` to `writer`, unchanged, until `reader` ends.
 ///
 /// Reads only the 5-byte header of each message and streams the body through in
 /// pieces, so a 1 GB row never sits in memory. On a clean end (between messages),
 /// shuts down `writer` so the other side sees the close too.
 ///
+/// From the app, Query and Parse bodies up to 16 MiB are read whole, forwarded,
+/// and then decoded, so a decode problem never changes what Postgres gets (D-041).
+///
 /// Generic over the reader and writer so tests can feed bytes from memory (D-038).
-pub async fn forward_frames<R, W>(reader: &mut R, writer: &mut W) -> io::Result<()>
+pub async fn forward_frames<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    direction: Direction,
+) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -38,9 +56,20 @@ where
                 ),
             ));
         }
+        let body = u64::from(length - 4);
+        if let Direction::FromApp { conn } = direction
+            && decode::wanted(header[0], body)
+        {
+            // `wanted` caps `body` at 16 MiB, so this allocation is bounded.
+            let mut buf = vec![0u8; body as usize];
+            reader.read_exact(&mut buf).await?;
+            writer.write_all(&header).await?;
+            writer.write_all(&buf).await?;
+            report(conn, header[0], &buf);
+            continue;
+        }
         // Each message goes out at once, without an output buffer (D-036).
         writer.write_all(&header).await?;
-        let body = u64::from(length - 4);
         // copy_buf reuses the reader's buffer, so there is no allocation per message.
         let copied = tokio::io::copy_buf(&mut (&mut *reader).take(body), writer).await?;
         if copied != body {
@@ -49,6 +78,21 @@ where
                 format!("stream ended inside a message: {copied} of {body} body bytes"),
             ));
         }
+    }
+}
+
+/// Print a decoded statement. Temporary: step 7 sends it to the tracer instead.
+fn report(conn: u64, kind: u8, body: &[u8]) {
+    match decode::decode(kind, body) {
+        Ok(Statement::Query { sql }) => eprintln!("interleave: conn {conn}: Query: {sql}"),
+        Ok(Statement::Parse { name, sql }) => {
+            eprintln!("interleave: conn {conn}: Parse {name:?}: {sql}")
+        }
+        // A message we cannot read is still forwarded; Postgres judges it (D-042).
+        Err(e) => eprintln!(
+            "interleave: conn {conn}: could not decode {:?}: {e}",
+            kind as char
+        ),
     }
 }
 
@@ -68,9 +112,17 @@ mod tests {
     /// Forward `input` through a reader that returns at most `chunk` bytes per read,
     /// so headers and bodies are cut at odd places.
     async fn forward(input: &[u8], chunk: usize) -> (io::Result<()>, Vec<u8>) {
+        forward_dir(input, chunk, Direction::FromServer).await
+    }
+
+    async fn forward_dir(
+        input: &[u8],
+        chunk: usize,
+        direction: Direction,
+    ) -> (io::Result<()>, Vec<u8>) {
         let mut reader = BufReader::with_capacity(chunk, input);
         let mut output = Vec::new();
-        let result = forward_frames(&mut reader, &mut output).await;
+        let result = forward_frames(&mut reader, &mut output, direction).await;
         (result, output)
     }
 
@@ -145,6 +197,40 @@ mod tests {
         let mut input = frame(b'Q', b"SELECT 1\0");
         input.truncate(input.len() - 3);
         let (result, _) = forward(&input, 8).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn app_messages_with_decoding_pass_through_byte_for_byte() {
+        let mut parse = vec![0u8]; // unnamed statement
+        parse.extend_from_slice(b"SELECT $1\0");
+        parse.extend_from_slice(&0i16.to_be_bytes());
+        let mut input = frame(b'Q', b"SELECT 1\0");
+        input.extend(frame(b'P', &parse));
+        input.extend(frame(b'Q', b"no terminating zero")); // bad: forwarded anyway
+        input.extend(frame(b'B', &[0, 0, 0, 0, 0, 0, 0])); // Bind: streamed, not decoded
+        for chunk in [1, 3, 4096] {
+            let (result, output) = forward_dir(&input, chunk, Direction::FromApp { conn: 1 }).await;
+            result.expect("valid frames forward cleanly");
+            assert!(output == input, "output differs from input (chunk {chunk})");
+        }
+    }
+
+    #[tokio::test]
+    async fn query_over_the_decode_limit_is_streamed_unchanged() {
+        let mut body = vec![b'x'; usize::try_from(decode::MAX_DECODE_BODY).unwrap() + 1];
+        body.push(0);
+        let input = frame(b'Q', &body);
+        let (result, output) = forward_dir(&input, 4096, Direction::FromApp { conn: 1 }).await;
+        result.expect("big frame forwards cleanly");
+        assert!(output == input, "big frame changed");
+    }
+
+    #[tokio::test]
+    async fn end_inside_decoded_body_is_an_error() {
+        let mut input = frame(b'Q', b"SELECT 1\0");
+        input.truncate(input.len() - 3);
+        let (result, _) = forward_dir(&input, 8, Direction::FromApp { conn: 1 }).await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 }

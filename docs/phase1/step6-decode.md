@@ -79,3 +79,14 @@ What we lose by hand decoding: later we decode more types (Bind, Execute, ReadyF
 
 ## DECISIONS.md entries this step adds
 D-039 (hand decoding; supersedes the `pgwire` part of D-006, if you agree), D-040 (decode only Query and Parse; Execute in step 7), D-041 (buffer Q/P up to 16 MiB, forward first, then decode), D-042 (decode errors do not close the connection; lossy UTF-8), D-043 (connection numbers).
+
+## Step 6 result (2026-11-01)
+- **Decision A:** Raghav chose hand decoding (D-039). AGENTS.md and PROJECT.md stack lines are updated, and D-006's status line notes the change.
+- **Decoder unit tests (8, in `src/decode.rs`):** valid Query; Parse unnamed and named with 2 parameter types; every truncation of 3 test messages (each cut at every byte) is an error with no panic; extra bytes and a negative type count are errors; a LATIN1 byte becomes `�`; only Q and P up to 16 MiB are decoded.
+- **Frame tests (3 new):** Query, Parse, a bad Query and a Bind pass through byte for byte with decoding on (reads of 1, 3 and 4096 bytes). A 16 MiB + 1 byte Query streams through unchanged. A stream that ends inside a decoded body is an error.
+- **By hand, through the proxy:**
+  - psql `SELECT 1` printed `conn 1: Query: SELECT 1`.
+  - `pgbench -M extended -t 2` printed 7 Parse lines per transaction, for example `Parse "": UPDATE pgbench_accounts SET abalance = abalance + $1 WHERE aid = $2;`.
+  - `pgbench -M prepared -t 50` printed only 7 Parse lines (`P_0` to `P_6`) for 50 transactions. This confirms problem B: step 7 must follow Execute.
+- All 33 tests pass. fmt and clippy clean.
+- Change from the plan: the connection counter is a plain `u64`, not an `AtomicU64`, because only the accept loop changes it (D-043).
