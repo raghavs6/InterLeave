@@ -85,7 +85,7 @@ Rules (also in `AGENTS.md`, section 2):
 ## D-006: Rust crates for the core
 
 - **Date:** 2026-10-22
-- **Status:** Accepted
+- **Status:** Accepted, except the `pgwire` part, which is superseded by D-039
 - **Decision:** Tokio (async runtime), `pgwire` (message types), `pg_query` (parser and fingerprints), `tokio-postgres` (side connection for `pg_blocking_pids`), `hyper` (HTTP record proxy), `clap` (CLI), `serde` and `serde_json` (YAML scenarios, JSONL traces). `axum` for the control API later. `testcontainers` for tests. `cargo-dist` for releases.
 - **Why:** Each is the standard, maintained choice for its job. `pg_query` is the real Postgres parser, so it never disagrees with the server, and its fingerprints group the same query with different values.
 - **Rejected:**
@@ -468,3 +468,61 @@ Rules (also in `AGENTS.md`, section 2):
 - **Rejected:**
   - A TCP-only function tested only end to end: simpler, but end-to-end tests do not catch framing bugs (D-035).
 - **Learn:** A generic parameter is worth it when it lets you test the hard cases. `Unpin` means "this value can be moved in memory while a future uses it", which Tokio's read and write helpers need.
+
+## D-039: Decode protocol messages by hand, not with pgwire
+
+- **Date:** 2026-11-01
+- **Status:** Accepted
+- **Supersedes:** the `pgwire` part of D-006.
+- **Decision:** InterLeave decodes Postgres protocol messages with its own small functions in `src/decode.rs`. Every field is length-checked, and a bad message returns an error. We do not use the `pgwire` crate. AGENTS.md and PROJECT.md now say so in their stack lines.
+- **Why:** Before choosing, we tested `pgwire` 0.42.1 (default features off) on three inputs. A valid Query decoded fine. A non-UTF-8 byte became `�`, which is acceptable. But a Parse cut short (no parameter count) **panicked**: `advance out of bounds: the len is 0 but advancing by 2`, because its decoder calls `buf.get_u16()` with no length check. Our bytes come from the network, and AGENTS.md forbids panics on network bytes. To use `pgwire` safely we would check every length before each call, which is the same work as decoding by hand. Hand decoding of Query and Parse is about 40 lines, and a unit test cuts each test message at every byte and expects an error, not a panic. Raghav chose this option on 2026-10-29.
+- **Rejected:**
+  - `pgwire` with our own length checks first: the same work, plus 26 crates, plus a copy into its `BytesMut` buffer type, and we still depend on it never panicking elsewhere.
+  - `pgwire` with `catch_unwind` around each call: using panics as error handling is fragile, and a panic in an async task is hard to contain.
+- **Cost:** later steps decode more types (Bind, Execute, ReadyForQuery, ErrorResponse, CommandComplete) by hand. Each one is a few fixed fields and C strings, and each gets the same truncation test.
+- **Learn:** A settled choice is a hypothesis until you test it on your hardest input. For a parser of untrusted bytes, the hardest input is a short or broken message.
+
+## D-040: Decode only Query and Parse now; prepared statements need Execute later
+
+- **Date:** 2026-11-01
+- **Status:** Accepted
+- **Decision:** Step 6 decodes only the two messages that carry SQL text: Query (`Q`) and Parse (`P`), and only in the app-to-Postgres direction. All other messages stream through as before.
+- **Why:** These two carry all the SQL. It keeps the step to one new thing.
+- **Known problem, checked:** with prepared statements, the app sends Parse once and then only Bind and Execute. `pgbench -M prepared -t 50` through the proxy printed only **7** Parse lines (`P_0` to `P_6`) for 50 transactions (350 statements). With `-M extended`, it printed 7 Parse lines per transaction. The analyzer needs every run, so step 7 must also decode Execute and keep a per-connection map of statement name to SQL.
+- **Rejected:**
+  - Decode Bind and Execute now: needed soon, but a second new idea in this step.
+- **Learn:** In the extended protocol, "the SQL was sent" and "the SQL ran" are different messages. A tracer must follow the one that matches the question it answers.
+
+## D-041: Read Query and Parse bodies whole, up to 16 MiB; forward first, then decode
+
+- **Date:** 2026-11-01
+- **Status:** Accepted
+- **Decision:** In the app-to-Postgres loop, a Query or Parse body of at most 16 MiB is read into a buffer, the header and body are written to Postgres, and only then is the buffer decoded. A bigger Query or Parse, and every other message type, streams through as in D-035, with no decoding.
+- **Why:** Decoding needs the whole body. Forwarding first means a decode bug cannot change or delay what Postgres gets. The 16 MiB cap stops one message from making the proxy hold up to 1 GB (the Postgres message limit). Very few apps send SQL text over 16 MiB; big `IN (...)` lists reach a few MB. A test sends a 16 MiB + 1 byte Query and checks it comes out byte for byte.
+- **Rejected:**
+  - No cap: one client could make the proxy hold 1 GB.
+  - Decode while streaming (no buffer): needs a decoder that works on pieces, which is much more code for no gain at these sizes.
+- **Learn:** Buffer only what you must inspect, cap it, and pass everything else straight through.
+
+## D-042: A decode error is a note, not a closed connection; SQL text is lossy UTF-8
+
+- **Date:** 2026-11-01
+- **Status:** Accepted
+- **Decision:** If a Query or Parse cannot be decoded, the proxy prints a note to stderr and keeps going; the message was already forwarded. SQL text becomes a Rust `String` with `from_utf8_lossy`, so an invalid UTF-8 byte becomes `�`.
+- **Why:** The proxy is a passthrough first. Postgres decides whether a message is valid and sends the real error to the app. Almost all apps use UTF-8 (`client_encoding` defaults to the database encoding, usually UTF8), and the analyzer needs UTF-8 because `pg_query` parses UTF-8.
+- **Rejected:**
+  - Close the connection on a decode error: the proxy would break apps that Postgres accepts.
+  - Keep raw bytes and convert later: more code paths, and every consumer would convert anyway.
+- **Learn:** An observer must never be stricter than the system it observes.
+
+## D-043: Number each connection with a plain counter in the accept loop
+
+- **Date:** 2026-11-01
+- **Status:** Accepted
+- **Decision:** `serve` gives each accepted connection the next number (1, 2, 3, ...). Stderr lines, and later trace lines, say `conn N`.
+- **Why:** The trace must say which connection sent each statement, so the analyzer can group statements. Only the accept loop touches the counter, so a plain `u64` is enough.
+- **Changed from the plan:** the step 6 doc said `AtomicU64` (a number many threads can change safely). That is needed only when several threads change the number. Here one loop does, so the plain integer is simpler and just as correct.
+- **Rejected:**
+  - The client's address and port as the id: ports are reused, so two connections in one trace could share an id.
+  - The Postgres backend pid: the proxy would have to read BackendKeyData first, and a pid is also reused.
+- **Learn:** Use the simplest tool for shared state: if only one place writes it, it is not shared.

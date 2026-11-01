@@ -10,9 +10,11 @@ use clap::{Args, Parser, Subcommand};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+mod decode;
 mod frame;
 mod startup;
 
+use frame::Direction;
 use startup::FirstMessage;
 
 /// Command-line interface for the `interleave` program.
@@ -54,6 +56,9 @@ pub async fn serve(listener: TcpListener, upstream: SocketAddr) -> io::Result<()
         "interleave: listening on {}, upstream {upstream}",
         listener.local_addr()?
     );
+    // Connection numbers for log and trace lines (D-043). Only this loop touches
+    // the counter, so a plain integer is enough.
+    let mut next_conn: u64 = 0;
     loop {
         let (client, peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -63,9 +68,11 @@ pub async fn serve(listener: TcpListener, upstream: SocketAddr) -> io::Result<()
                 continue;
             }
         };
+        next_conn += 1;
+        let conn = next_conn;
         tokio::spawn(async move {
-            if let Err(e) = relay(client, upstream).await {
-                eprintln!("interleave: connection from {peer}: {e}");
+            if let Err(e) = relay(client, upstream, conn).await {
+                eprintln!("interleave: conn {conn} from {peer}: {e}");
             }
         });
     }
@@ -73,7 +80,7 @@ pub async fn serve(listener: TcpListener, upstream: SocketAddr) -> io::Result<()
 
 /// Handle the startup phase, then open one upstream connection for this client
 /// and forward whole messages both ways until both sides close.
-async fn relay(mut client: TcpStream, upstream: SocketAddr) -> io::Result<()> {
+async fn relay(mut client: TcpStream, upstream: SocketAddr, conn: u64) -> io::Result<()> {
     // Postgres messages are small and each one waits for an answer, so Nagle's
     // algorithm only adds delay. Postgres sets TCP_NODELAY on its side too.
     client.set_nodelay(true)?;
@@ -90,8 +97,12 @@ async fn relay(mut client: TcpStream, upstream: SocketAddr) -> io::Result<()> {
             let mut client_read = BufReader::new(client_read);
             let mut server_read = BufReader::new(server_read);
             tokio::try_join!(
-                frame::forward_frames(&mut client_read, &mut server_write),
-                frame::forward_frames(&mut server_read, &mut client_write),
+                frame::forward_frames(
+                    &mut client_read,
+                    &mut server_write,
+                    Direction::FromApp { conn }
+                ),
+                frame::forward_frames(&mut server_read, &mut client_write, Direction::FromServer),
             )?;
         }
         // Postgres reads the cancel key, acts on it, and closes. Nothing comes back.
