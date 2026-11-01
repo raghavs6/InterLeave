@@ -61,3 +61,18 @@ Sync    'S'  end of this batch
 
 ## DECISIONS.md entries this step adds
 D-044 (split the old step 7: tracking now, tracer next), D-045 (per-connection statement and portal tables, report at Execute), D-046 (decode only Bind's names; ignore Close; Query clears unnamed).
+
+## Step 7 result (2026-11-01)
+- **New module `src/track.rs`** (the tables) and Bind and Execute decoding in `src/decode.rs`.
+- **Unit tests (30 in the library, 9 new):** Bind reads only the two names (a cut inside the names is an error, a cut after them is fine); Execute, and every cut of it, is checked; Parse+Bind+Execute reports each of 3 runs; unnamed entries are replaced; a Query clears the unnamed ones and keeps named ones; unknown names give notes and never an older SQL; `forget` clears names of its kind.
+- **By hand, through the proxy:**
+
+  | pgbench mode | transactions | Execute lines | Query lines | notes |
+  |---|---|---|---|---|
+  | `-M prepared` | 50 | 350 | 2 (setup) | 0 |
+  | `-M extended` | 2 | 14 | 2 (setup) | 0 |
+  | `-M simple` | 2 | 0 | 16 | 0 |
+
+  `-M prepared` was 7 lines in step 6. Now every run shows, for example `conn 2: Execute "P_1": UPDATE pgbench_accounts SET abalance = abalance + $1 WHERE aid = $2;`.
+- All earlier tests pass (41 in total). fmt and clippy clean.
+- One addition to the design: an unreadable or too-big **Query** also clears the unnamed statement and portal, because Postgres destroys them on any Query (D-046).

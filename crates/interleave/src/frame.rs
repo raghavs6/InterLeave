@@ -8,7 +8,8 @@ use std::io;
 
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::decode::{self, Statement};
+use crate::decode;
+use crate::track::{Run, Tracker};
 
 /// Which way a frame loop forwards. Only app messages carry SQL (D-040).
 #[derive(Clone, Copy, Debug)]
@@ -25,8 +26,9 @@ pub enum Direction {
 /// pieces, so a 1 GB row never sits in memory. On a clean end (between messages),
 /// shuts down `writer` so the other side sees the close too.
 ///
-/// From the app, Query and Parse bodies up to 16 MiB are read whole, forwarded,
-/// and then decoded, so a decode problem never changes what Postgres gets (D-041).
+/// From the app, Query, Parse, Bind and Execute bodies up to 16 MiB are read whole,
+/// forwarded, and then decoded, so a decode problem never changes what Postgres
+/// gets (D-041). A `Tracker` follows prepared statements and reports each run (D-045).
 ///
 /// Generic over the reader and writer so tests can feed bytes from memory (D-038).
 pub async fn forward_frames<R, W>(
@@ -39,6 +41,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut header = [0u8; 5];
+    let mut tracker = Tracker::default();
     loop {
         // A stream that ends before a new message starts is a clean close.
         if reader.read(&mut header[..1]).await? == 0 {
@@ -58,15 +61,22 @@ where
         }
         let body = u64::from(length - 4);
         if let Direction::FromApp { conn } = direction
-            && decode::wanted(header[0], body)
+            && decode::is_tracked(header[0])
         {
-            // `wanted` caps `body` at 16 MiB, so this allocation is bounded.
-            let mut buf = vec![0u8; body as usize];
-            reader.read_exact(&mut buf).await?;
-            writer.write_all(&header).await?;
-            writer.write_all(&buf).await?;
-            report(conn, header[0], &buf);
-            continue;
+            if body <= decode::MAX_DECODE_BODY {
+                // Capped at 16 MiB just above, so this allocation is bounded.
+                let mut buf = vec![0u8; body as usize];
+                reader.read_exact(&mut buf).await?;
+                writer.write_all(&header).await?;
+                writer.write_all(&buf).await?;
+                track(&mut tracker, conn, header[0], &buf);
+                continue;
+            }
+            eprintln!(
+                "interleave: conn {conn}: {:?} of {body} bytes is too big to decode",
+                header[0] as char
+            );
+            tracker.forget(header[0]);
         }
         // Each message goes out at once, without an output buffer (D-036).
         writer.write_all(&header).await?;
@@ -81,18 +91,24 @@ where
     }
 }
 
-/// Print a decoded statement. Temporary: step 7 sends it to the tracer instead.
-fn report(conn: u64, kind: u8, body: &[u8]) {
-    match decode::decode(kind, body) {
-        Ok(Statement::Query { sql }) => eprintln!("interleave: conn {conn}: Query: {sql}"),
-        Ok(Statement::Parse { name, sql }) => {
-            eprintln!("interleave: conn {conn}: Parse {name:?}: {sql}")
+/// Decode one app message, update the tracker, and print each statement run.
+/// Temporary: step 8 sends runs to the tracer instead of stderr.
+fn track(tracker: &mut Tracker, conn: u64, kind: u8, body: &[u8]) {
+    let run = match decode::decode(kind, body) {
+        Ok(message) => tracker.apply(message),
+        Err(e) => {
+            // A message we cannot read is still forwarded; Postgres judges it (D-042).
+            tracker.forget(kind);
+            Some(Err(format!("could not decode {:?}: {e}", kind as char)))
         }
-        // A message we cannot read is still forwarded; Postgres judges it (D-042).
-        Err(e) => eprintln!(
-            "interleave: conn {conn}: could not decode {:?}: {e}",
-            kind as char
-        ),
+    };
+    match run {
+        Some(Ok(Run::Query { sql })) => eprintln!("interleave: conn {conn}: Query: {sql}"),
+        Some(Ok(Run::Execute { statement, sql })) => {
+            eprintln!("interleave: conn {conn}: Execute {statement:?}: {sql}")
+        }
+        Some(Err(note)) => eprintln!("interleave: conn {conn}: {note}"),
+        None => {}
     }
 }
 
