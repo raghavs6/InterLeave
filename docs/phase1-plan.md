@@ -49,4 +49,5 @@ Why this order:
 - Step 5: [message framing](phase1/step5-framing.md)
 - Step 6: [decode statements (Query and Parse)](phase1/step6-decode.md)
 - Step 7: [follow prepared statements (Bind and Execute)](phase1/step7-prepared.md)
-- Steps 8 to 11: a new file each, added when the step is designed.
+- Step 8: [the tracer writes trace.jsonl](phase1/step8-tracer.md)
+- Steps 9 to 11: a new file each, added when the step is designed.
