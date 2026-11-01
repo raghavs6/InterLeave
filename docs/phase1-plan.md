@@ -26,10 +26,13 @@ Each step has its own file in [`docs/phase1/`](phase1/). The file holds the step
  4. Startup phase                   -> verify: proxy answers `N` to SSLRequest; cancel (Ctrl-C in psql) still works
  5. Message framing                 -> verify: frames are forwarded byte-for-byte; tests still pass
  6. Decode statements               -> verify: proxy logs the SQL of Query and Parse messages
- 7. Tracer writes trace.jsonl       -> verify: one JSON line per statement, for psql and pgbench
- 8. Extended protocol tests         -> verify: `pgbench -M extended` and `-M prepared`, tokio-postgres
- 9. Shutdown and failure paths      -> verify: Ctrl-C, client drops, Postgres drops; no hung tasks
-10. Phase PR                        -> verify: fmt, clippy, tests clean; PR explains D-numbers
+ 7. Follow prepared statements     -> verify: `pgbench -M prepared -t 50` reports 350 runs, not 7
+ 8. Tracer writes trace.jsonl       -> verify: one JSON line per statement, for psql and pgbench
+ 9. Extended protocol tests         -> verify: `pgbench -M extended` and `-M prepared`, tokio-postgres
+10. Shutdown and failure paths      -> verify: Ctrl-C, client drops, Postgres drops; no hung tasks
+11. Phase PR                        -> verify: fmt, clippy, tests clean; PR explains D-numbers
+
+(Steps 7 and 8 were one step until step 6 showed that prepared statements need their own step. See D-044.)
 ```
 
 Why this order:
@@ -45,4 +48,5 @@ Why this order:
 - Step 4: [startup phase (answer `N` to SSLRequest)](phase1/step4-startup.md)
 - Step 5: [message framing](phase1/step5-framing.md)
 - Step 6: [decode statements (Query and Parse)](phase1/step6-decode.md)
-- Steps 7 to 10: a new file each, added when the step is designed.
+- Step 7: [follow prepared statements (Bind and Execute)](phase1/step7-prepared.md)
+- Steps 8 to 11: a new file each, added when the step is designed.
