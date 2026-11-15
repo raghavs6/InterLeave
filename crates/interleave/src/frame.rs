@@ -45,9 +45,16 @@ where
     let mut tracker = Tracker::default();
     loop {
         // A stream that ends before a new message starts is a clean close.
-        if reader.read(&mut header[..1]).await? == 0 {
-            writer.shutdown().await?;
-            return Ok(());
+        // A reset there is one too: the peer left between messages, and only
+        // the timing of unread bytes decides if its kernel sends FIN or reset (D-057).
+        match reader.read(&mut header[..1]).await {
+            Ok(0) => {
+                writer.shutdown().await?;
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
+            Ok(_) => {}
+            Err(e) => return Err(e),
         }
         reader.read_exact(&mut header[1..]).await?;
         let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
@@ -156,6 +163,45 @@ mod tests {
             runs.push(event);
         }
         (result, output, runs)
+    }
+
+    /// A reader that fails with "connection reset", like a socket whose peer reset it.
+    struct Reset;
+
+    impl tokio::io::AsyncRead for Reset {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+
+    /// Forward `input`, then a reset.
+    async fn forward_then_reset(input: &[u8]) -> (io::Result<()>, Vec<u8>) {
+        let mut reader = BufReader::new(input.chain(Reset));
+        let mut output = Vec::new();
+        let result = forward_frames(&mut reader, &mut output, Direction::FromServer).await;
+        (result, output)
+    }
+
+    #[tokio::test]
+    async fn reset_between_messages_is_a_clean_end() {
+        let input = [frame(b'Z', b"I"), frame(b'Z', b"T")].concat();
+        let (result, output) = forward_then_reset(&input).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(output, input);
+    }
+
+    #[tokio::test]
+    async fn reset_inside_a_message_is_an_error() {
+        let whole = frame(b'D', b"some row bytes");
+        for cut in 1..whole.len() {
+            let (result, _) = forward_then_reset(&whole[..cut]).await;
+            let error = result.expect_err("a cut message must fail");
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset, "cut at {cut}");
+        }
     }
 
     async fn forward_dir(

@@ -675,3 +675,59 @@ Rules (also in `AGENTS.md`, section 2):
 - **Rejected:**
   - All four now: more setup than phase 1 needs.
 - **Learn:** Cover the distinct behaviours first, then add clients when a user needs them.
+
+## D-056: Split "shutdown and failure paths" into two steps
+
+- **Date:** 2026-11-15
+- **Status:** Accepted
+- **Decision:** Phase 1 step 10 is the failure paths only. Clean shutdown (Ctrl-C and SIGTERM, flush the trace) is step 11. The phase PR moves to step 12.
+- **Why:** AGENTS.md section 4 says one new thing per step. Failure paths change how one connection ends. Shutdown changes how the whole proxy ends. Each needs its own tests and its own explanation.
+- **Rejected:**
+  - One step for both: two new things, too big to hold in the head at once.
+- **Learn:** When a step's name has "and" in it, check if it is two steps.
+
+## D-057: A write to an app that has already gone is a normal close
+
+- **Date:** 2026-11-15
+- **Status:** Accepted
+- **Decision:** The proxy does not report an error when a connection ends because the app went away at a message boundary. In detail:
+  - The two frame loops (app to Postgres, Postgres to app) run under `tokio::select!`, not `try_join!`.
+  - If the app loop ends first with `Ok`, the proxy waits for the Postgres loop. If that loop then fails with `BrokenPipe`, `ConnectionReset` or `ConnectionAborted` (the app is gone), that is a normal close.
+  - If the Postgres loop fails first with one of those errors, the proxy waits for the app loop. The app's socket is dead, so that loop ends at once. Its result decides: `Ok` is a normal close, an error is reported.
+  - A frame loop treats a reset that arrives **between** messages like an end of stream (`Ok`). A reset **inside** a message is still an error.
+  - Any other ending (the Postgres loop ends `Ok`, any other error) stops the connection at once and closes both sockets.
+- **Why:** tokio-postgres, at the end of a program, sends Close, Sync and Terminate and closes its socket without reading the answers. The proxy then forwards Postgres's answers to a closed socket and gets `EPIPE`. Nothing is lost; the proxy only printed a false error. The test `tokio_postgres_close_is_not_an_error` showed three versions of this race, one after another:
+  - Without the rule, 2 or 3 of 3 connections reported `Broken pipe`.
+  - With only the first rule, 2 of 13 test runs reported `Broken pipe`. The Postgres loop can fail before the app loop has read the app's end of stream.
+  - With the second rule too, 1 of 15 runs reported `Connection reset by peer`. The app's kernel sends a reset when data arrives after it closed. If the reset arrives before the proxy reads the end of stream, Linux reports the reset instead of the end.
+  - With all three, 30 runs in a row (90 connections) were clean.
+- **A change from the design doc:** the doc said `join!` (wait for both loops). While coding I saw that `join!` can hang: if the app resets in the middle of a message while Postgres is idle, the Postgres loop never ends. `select!` stops at once in that case.
+- **Rejected:**
+  - Hide every `BrokenPipe` and reset: it would also hide an app that dies in the middle of a message, which the gate will need to see.
+  - Keep reading Postgres's answers after the app has gone, and drop them: more code for the same result.
+  - `join!`: can hang, see above.
+- **Learn:** "The peer closed" and "the peer reset" can be the same event at a message boundary. Which one you see depends on timing in two kernels. Judge an ending by where in the protocol it happened, not by the error code alone. And a test must make the program shape that shows the bug: my first test awaited the tokio-postgres connection task, which reads the answers, so it never showed the bug.
+
+## D-058: Startup timeout flag, default 60 seconds
+
+- **Date:** 2026-11-15
+- **Status:** Accepted
+- **Decision:** `--startup-timeout <seconds>` (fractions allowed, must be above 0, default 60). A client that does not finish the startup phase (TLS question and first real message) in that time is closed. After the startup phase there is no time limit.
+- **Why:** Before this, a client that connected and sent nothing kept a task and a socket forever (the gap noted in D-033). 60 seconds is Postgres's own `authentication_timeout` default (checked on the test server: `1min`), so the proxy is never stricter than Postgres. After login, an app's connection pool may keep connections idle for hours, so an idle limit would break real apps.
+- **Checked:** `silent_client_is_closed_after_startup_timeout` and `ssl_request_then_silence_is_closed_after_startup_timeout` (300 ms timeout, closed between 250 ms and 1 s). Break on purpose (timeout times 1000): both fail. `idle_after_login_is_not_closed` idles for twice the timeout, then runs `SELECT 1`.
+- **Rejected:**
+  - No timeout: a slow leak of tasks and sockets.
+  - An idle timeout for the whole connection: breaks connection pools.
+  - A fixed value in code: AGENTS.md says timeouts are flags.
+- **Learn:** Put a time limit on each phase where the other side owes you something, not on the whole session.
+
+## D-059: Connection errors go to a channel
+
+- **Date:** 2026-11-15
+- **Status:** Accepted
+- **Decision:** `serve` takes an `ErrorSender`. When a connection ends with an error, it sends a `ConnError { conn, peer, error }`. `main` prints each one to stderr as before. Tests collect them and check the list.
+- **Why:** The step 10 checks must prove that **no** error was reported. A test cannot read stderr of code that runs in its own process. A channel is the same pattern as the trace (D-047). The channel is unbounded because there is at most one error per connection.
+- **Rejected:**
+  - Run the `interleave` binary as a child process and read its stderr: real, but slower, and every other test starts the proxy in its own process.
+  - Return a count from `serve`: `serve` never returns, so the count would need shared state anyway.
+- **Learn:** If a test must check what a component says, give the component a channel to say it on. The human output becomes one listener among others.

@@ -48,8 +48,16 @@ fn upstream() -> SocketAddr {
         .unwrap_or_else(|e| panic!("{PG_ENV}={value:?} is not host:port: {e}"))
 }
 
-/// Every statement run the proxy reported, collected by a task in the test.
-struct Events(Arc<Mutex<Vec<Event>>>);
+/// Startup time limit in tests. Short, so the idle test below proves that it
+/// does not apply after login.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Every statement run and every connection error the proxy reported,
+/// collected by tasks in the test.
+struct Events {
+    runs: Arc<Mutex<Vec<Event>>>,
+    errors: Arc<Mutex<Vec<String>>>,
+}
 
 impl Events {
     /// Wait until at least `n` runs have arrived (or 5 s pass), then return all of them.
@@ -57,13 +65,18 @@ impl Events {
     /// can arrive a moment after the client exits.
     async fn at_least(&self, n: usize) -> Vec<Run> {
         for _ in 0..500 {
-            if self.0.lock().expect("collector never panics").len() >= n {
+            if self.runs.lock().expect("collector never panics").len() >= n {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let events = self.0.lock().expect("collector never panics");
+        let events = self.runs.lock().expect("collector never panics");
         events.iter().map(|e| e.run.clone()).collect()
+    }
+
+    /// The connection errors reported so far, as text.
+    fn errors(&self) -> Vec<String> {
+        self.errors.lock().expect("collector never panics").clone()
     }
 }
 
@@ -86,9 +99,32 @@ async fn start_proxy() -> (SocketAddr, Events) {
                 .push(event);
         }
     });
+    let (errors, mut error_receiver) = interleave::error_channel();
+    let error_list = Arc::new(Mutex::new(Vec::new()));
+    let error_sink = Arc::clone(&error_list);
+    tokio::spawn(async move {
+        while let Some(e) = error_receiver.recv().await {
+            error_sink
+                .lock()
+                .expect("test thread never panics while holding it")
+                .push(format!("conn {}: {}", e.conn, e.error));
+        }
+    });
     // These tasks end when the test's runtime shuts down at the end of the test.
-    tokio::spawn(interleave::serve(listener, upstream(), trace));
-    (addr, Events(collected))
+    tokio::spawn(interleave::serve(
+        listener,
+        upstream(),
+        STARTUP_TIMEOUT,
+        trace,
+        errors,
+    ));
+    (
+        addr,
+        Events {
+            runs: collected,
+            errors: error_list,
+        },
+    )
 }
 
 /// Start a Postgres client tool against `addr`, with `kill_on_drop` so a timeout
@@ -365,6 +401,8 @@ async fn tokio_postgres_runs_are_traced() {
     assert_eq!(pairs[7], ("query", "SELECT 'simple'; SELECT 'two'"));
     // tokio-postgres names every statement.
     assert!(runs[..7].iter().all(|r| !statement_name(r).is_empty()));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(events.errors(), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -413,4 +451,174 @@ async fn psycopg_runs_are_traced() {
     let names: Vec<_> = runs[3..9].iter().map(statement_name).collect();
     assert!(names[..5].iter().all(|n| n.is_empty()), "names: {names:?}");
     assert!(!names[5].is_empty(), "names: {names:?}");
+}
+
+/// Connect with tokio-postgres to `addr` (the proxy, or Postgres itself).
+/// The connection task ends when the returned client is dropped.
+async fn connect(addr: SocketAddr) -> (tokio_postgres::Client, tokio::task::JoinHandle<()>) {
+    let user = std::env::var("PGUSER").unwrap_or_else(|_| "postgres".into());
+    let config = format!("host={} port={} user={user}", addr.ip(), addr.port());
+    let (client, connection) = tokio_postgres::connect(&config, tokio_postgres::NoTls)
+        .await
+        .unwrap_or_else(|e| panic!("tokio-postgres connects to {addr}: {e}"));
+    let io = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    (client, io)
+}
+
+/// How many server processes have `application_name = app`, asked of Postgres
+/// directly (not through the proxy).
+async fn backends_named(side: &tokio_postgres::Client, app: &str) -> i64 {
+    side.query_one(
+        "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1",
+        &[&app],
+    )
+    .await
+    .expect("query pg_stat_activity")
+    .get(0)
+}
+
+/// Poll `backends_named` until it equals `want`, for at most 5 s. Returns the last count.
+async fn wait_for_backends(side: &tokio_postgres::Client, app: &str, want: i64) -> i64 {
+    let mut count = -1;
+    for _ in 0..100 {
+        count = backends_named(side, app).await;
+        if count == want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    count
+}
+
+#[tokio::test]
+async fn tokio_postgres_close_is_not_an_error() {
+    // The step 9 "Broken pipe": a program that uses tokio-postgres returns from
+    // main. Its runtime stops, so tokio-postgres sends Close, Sync and Terminate
+    // and the socket closes without reading the answers. That is a normal close
+    // (D-057). This runs that program shape on its own runtime in its own thread.
+    let (addr, events) = start_proxy().await;
+    for _ in 0..3 {
+        let program = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("build a runtime");
+            runtime.block_on(async {
+                let (client, _io) = connect(addr).await;
+                let stmt = client.prepare("SELECT $1::text").await.expect("prepare");
+                client.query(&stmt, &[&"v"]).await.expect("run");
+            });
+            // `runtime` is dropped here, like the end of `#[tokio::main]`.
+        });
+        tokio::task::spawn_blocking(move || program.join())
+            .await
+            .expect("join task")
+            .expect("program thread");
+    }
+    // Give the proxy a moment to finish its side of each connection.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(events.errors(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn client_killed_mid_query_frees_postgres() {
+    let (addr, _) = start_proxy().await;
+    let (side, _side_io) = connect(upstream()).await;
+    let app = "il_kill_test";
+    let mut psql = client("psql", addr, &["-X", "-c", "SELECT pg_sleep(2)"]);
+    psql.env("PGAPPNAME", app);
+    let mut child = psql.spawn().expect("start psql");
+    assert_eq!(
+        wait_for_backends(&side, app, 1).await,
+        1,
+        "psql never reached Postgres"
+    );
+    child.kill().await.expect("kill psql"); // SIGKILL: no Terminate message
+    // The proxy closes its Postgres socket. Postgres sees that when pg_sleep ends
+    // and its answer cannot be delivered, and it ends that server process.
+    assert_eq!(
+        wait_for_backends(&side, app, 0).await,
+        0,
+        "the server process of the killed client is still there after 5 s"
+    );
+}
+
+#[tokio::test]
+async fn postgres_drop_mid_transaction_reaches_client() {
+    let (addr, events) = start_proxy().await;
+    let (side, _side_io) = connect(upstream()).await;
+    let app = "il_term_test";
+    let mut psql = client(
+        "psql",
+        addr,
+        &[
+            "-X",
+            "-c",
+            "BEGIN",
+            "-c",
+            "SELECT pg_sleep(10)",
+            "-c",
+            "COMMIT",
+        ],
+    );
+    psql.env("PGAPPNAME", app)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = psql.spawn().expect("start psql");
+    // Wait until psql is inside pg_sleep, then end its server process.
+    let mut sleeping = false;
+    for _ in 0..100 {
+        let row = side
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE application_name = $1 AND query = 'SELECT pg_sleep(10)'",
+                &[&app],
+            )
+            .await
+            .expect("query pg_stat_activity");
+        if row.get::<_, i64>(0) == 1 {
+            sleeping = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(sleeping, "psql never started pg_sleep");
+    side.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1",
+        &[&app],
+    )
+    .await
+    .expect("pg_terminate_backend");
+
+    // psql must see the real Postgres error at once, not wait out the 10 s sleep.
+    let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .expect("psql did not exit within 5 s of the drop")
+        .expect("psql output");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "psql should fail; stderr: {stderr}");
+    assert!(
+        stderr.contains("terminating connection due to administrator command"),
+        "stderr: {stderr}"
+    );
+    // Postgres closed the session after its error. That is a normal end for the proxy.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(events.errors(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn idle_after_login_is_not_closed() {
+    // The startup timeout covers only the startup phase (D-058). A pooled
+    // connection may sit idle much longer.
+    let (addr, events) = start_proxy().await;
+    let (client, _io) = connect(addr).await;
+    tokio::time::sleep(STARTUP_TIMEOUT * 2).await;
+    let row = client
+        .query_one("SELECT 1::int", &[])
+        .await
+        .expect("query after idling past the startup timeout");
+    assert_eq!(row.get::<_, i32>(0), 1);
+    assert_eq!(events.errors(), Vec::<String>::new());
 }
