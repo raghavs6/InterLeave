@@ -569,3 +569,62 @@ Rules (also in `AGENTS.md`, section 2):
   - Handle Close now: more code for no visible change.
   - Keep old entries after an unreadable Parse or Bind: risk of a wrong SQL in the trace.
 - **Learn:** When an observer loses track, it should say "I don't know" rather than guess. Clear the state that might be wrong.
+
+## D-047: Connections send runs to one writer over a bounded channel, and never drop one
+
+- **Date:** 2026-11-15
+- **Status:** Accepted
+- **Decision:** Every statement run goes from its connection task to one trace writer through a Tokio `mpsc` channel that holds 1,024 events. When the channel is full, the connection waits (`send().await`). If the writer has stopped, the send fails, and that connection closes with "the trace writer has stopped". This needs Tokio's `sync` feature (not a new crate).
+- **Why:** One owner of the file means lines never mix and no lock is needed: the channel is the only place where tasks meet, and it is built for many senders. Waiting instead of dropping means the trace is complete; a missing line could hide a race. Closing the connection when the writer is gone makes a broken trace loud instead of silent.
+- **Rejected:**
+  - Unbounded channel: never waits, but memory grows without limit if the writer falls behind.
+  - Drop events when full: fast, but a silent gap in the trace.
+  - Every connection writes the file itself behind a mutex: works, but all connections fight over one lock, and the file needs care in every place that writes.
+- **Learn:** Shrink the shared part to one well-tested tool (here, the channel). Then the rest of the code has no shared state to get wrong.
+
+## D-048: The writer runs on the blocking pool with a BufWriter and flushes when idle
+
+- **Date:** 2026-11-15
+- **Status:** Accepted
+- **Decision:** `spawn_writer` creates (truncates) the trace file at once, then runs the writer loop with `tokio::task::spawn_blocking`. The loop takes events with `try_recv`; when none is waiting, it flushes its `BufWriter` and then sleeps in `blocking_recv`. It stops, after a final flush, when every sender is dropped, and returns the number of lines.
+- **Why:** File writes can block a thread. On an async thread that would also pause the sockets on it. The blocking pool is Tokio's place for such work. The `BufWriter` writes big pieces under load, and the flush-when-idle rule keeps the file current when traffic stops. Creating the file before the proxy starts means a bad `--trace` path fails at startup, not at the first query. The dropped senders are the writer's stop signal (AGENTS.md task rule).
+- **Rejected:**
+  - `tokio::fs`: sends every small write to the blocking pool one by one, which is slower for many short lines.
+  - Flush after every line: one system call per statement.
+  - A plain `std::thread`: works, but then the writer is outside Tokio, and step 10's shutdown would need a second mechanism to wait for it.
+- **Learn:** In async Rust, keep blocking work off the async threads. "Flush when the queue is empty" gives batching under load and freshness when idle, with no timer.
+
+## D-049: trace.jsonl is JSON Lines written with serde and serde_json
+
+- **Date:** 2026-11-15
+- **Status:** Accepted
+- **Decision:** Each line is one JSON object: `seq`, `ts_us`, `conn`, `kind` (`"query"` or `"execute"`), `statement` (only for execute), `sql`. We add two crates, `serde` (with `derive`) and `serde_json`, as planned in D-006. Raghav signed off on 2026-11-15.
+- **Why:** SQL text holds quotes, new lines and any Unicode; hand-written JSON escaping is easy to get wrong. A unit test writes SQL with `"`, a new line and `é`, and reads every line back as valid JSON. `serde` derive turns a plain struct into JSON with no extra code.
+- **Rejected:**
+  - Hand-written JSON: fewer crates, but an escaping bug corrupts the trace.
+  - CSV: SQL with commas and new lines makes it fragile.
+  - One big JSON array: the file is invalid until the closing `]`, so a crash loses all of it.
+- **Learn:** JSON Lines is the right shape for an append-only log: every line stands alone, and a reader can stop at any line.
+
+## D-050: Wall-clock ts_us for humans, seq for order
+
+- **Date:** 2026-11-15
+- **Status:** Accepted
+- **Decision:** `ts_us` is wall-clock time in microseconds since 1970, read in the connection task just after the message is forwarded. `seq` (1, 2, 3, ...) is set by the writer in the order it receives events. The order of the trace is `seq`.
+- **Why:** Wall-clock time can be matched with the app's own logs. But two lines can have the same `ts_us`, and the wall clock can jump when it is corrected, so it cannot be the order. `seq` has no ties and no jumps. Within one connection, `seq` order is send order, because each connection sends its events in order on one channel. Checked: in a run with 8 pgbench clients (5,603 lines), every connection's statements appeared in the right cycle (`P_0` to `P_6`) with no break, and `seq` had no gaps.
+- **Rejected:**
+  - Time since the proxy started (monotonic): never jumps, but cannot be matched to app logs.
+  - Order by `ts_us`: ties and clock jumps.
+- **Learn:** Keep "when" (for people) separate from "in what order" (for programs).
+
+## D-051: `--trace` flag, file replaced at start; notes stay on stderr
+
+- **Date:** 2026-11-15
+- **Status:** Accepted
+- **Decision:** `interleave proxy --trace <path>` sets the file; the default is `trace.jsonl`. The proxy replaces (truncates) the file when it starts. Only statement runs go to the trace. Notes ("unknown portal", "could not decode", "too big to decode") stay on stderr. `serve` now takes the channel's sender, so tests pass their own channel and read events in memory.
+- **Why:** One proxy run is one trace; appending would mix runs and restart `seq` in the middle of a file. The trace is data for the analyzer; notes are for the developer. Passing the sender into `serve` lets the end-to-end tests check the exact events without files or flush timing.
+- **Rejected:**
+  - Append to an existing file: mixes runs.
+  - A required flag with no default: `interleave proxy` should work with no flags.
+  - Notes as trace lines: possible later if the analyzer needs to know about gaps.
+- **Learn:** Separate data from diagnostics. Each gets its own channel and its own reader.

@@ -14,8 +14,10 @@
 
 use std::net::SocketAddr;
 use std::process::Output;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use interleave::{Event, Run};
 use tokio::process::Command;
 
 const PG_ENV: &str = "INTERLEAVE_TEST_PG";
@@ -38,17 +40,47 @@ fn upstream() -> SocketAddr {
         .unwrap_or_else(|e| panic!("{PG_ENV}={value:?} is not host:port: {e}"))
 }
 
-/// Start the proxy on a free port and return the address the app should use.
-async fn start_proxy() -> SocketAddr {
+/// Every statement run the proxy reported, collected by a task in the test.
+struct Events(Arc<Mutex<Vec<Event>>>);
+
+impl Events {
+    /// Wait until at least `n` runs have arrived (or 5 s pass), then return all of them.
+    /// The proxy sends a run right after it forwards the message, so the last runs
+    /// can arrive a moment after the client exits.
+    async fn at_least(&self, n: usize) -> Vec<Run> {
+        for _ in 0..500 {
+            if self.0.lock().expect("collector never panics").len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let events = self.0.lock().expect("collector never panics");
+        events.iter().map(|e| e.run.clone()).collect()
+    }
+}
+
+/// Start the proxy on a free port. Return the address the app should use, and the
+/// runs it reports. The collector drains the channel, so the proxy never waits on it.
+async fn start_proxy() -> (SocketAddr, Events) {
     let listener = interleave::bind("127.0.0.1:0".parse().expect("valid literal address"))
         .await
         .expect("bind to a free port");
     let addr = listener
         .local_addr()
         .expect("bound listener has an address");
-    // The task ends when the test's runtime shuts down at the end of the test.
-    tokio::spawn(interleave::serve(listener, upstream()));
-    addr
+    let (trace, mut receiver) = interleave::trace_channel();
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&collected);
+    tokio::spawn(async move {
+        while let Some(event) = receiver.recv().await {
+            sink.lock()
+                .expect("test thread never panics while holding it")
+                .push(event);
+        }
+    });
+    // These tasks end when the test's runtime shuts down at the end of the test.
+    tokio::spawn(interleave::serve(listener, upstream(), trace));
+    (addr, Events(collected))
 }
 
 /// Start a Postgres client tool against `addr`, with `kill_on_drop` so a timeout
@@ -84,14 +116,14 @@ async fn run(tool: &str, addr: SocketAddr, args: &[&str]) -> Output {
 
 #[tokio::test]
 async fn psql_select_1() {
-    let addr = start_proxy().await;
+    let (addr, _) = start_proxy().await;
     let out = run("psql", addr, &["-X", "-tA", "-c", "SELECT 1"]).await;
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
 }
 
 #[tokio::test]
 async fn pgbench_8_clients() {
-    let addr = start_proxy().await;
+    let (addr, _) = start_proxy().await;
     run("pgbench", addr, &["-i", "-q"]).await;
     // A fixed count (8 clients x 50) gives the same work and an exact total on every run.
     let out = run("pgbench", addr, &["-c", "8", "-j", "2", "-t", "50"]).await;
@@ -108,7 +140,7 @@ async fn pgbench_8_clients() {
 
 #[tokio::test]
 async fn psql_sslmode_require_is_refused() {
-    let addr = start_proxy().await;
+    let (addr, _) = start_proxy().await;
     // sslmode=require: psql must fail, because the proxy answers N to SSLRequest.
     let out = output("psql", addr, &["-X", "-c", "SELECT 1", "sslmode=require"]).await;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -121,7 +153,7 @@ async fn psql_sslmode_require_is_refused() {
 
 #[tokio::test]
 async fn ctrl_c_cancels_query_through_proxy() {
-    let addr = start_proxy().await;
+    let (addr, _) = start_proxy().await;
     let mut psql = client("psql", addr, &["-X", "-c", "SELECT pg_sleep(30)"]);
     let child = psql
         .stderr(std::process::Stdio::piped())
@@ -151,7 +183,7 @@ async fn ctrl_c_cancels_query_through_proxy() {
 
 #[tokio::test]
 async fn ten_megabyte_row() {
-    let addr = start_proxy().await;
+    let (addr, _) = start_proxy().await;
     // One DataRow message of about 10 MB: its body is streamed through in pieces.
     let out = run(
         "psql",
@@ -166,7 +198,7 @@ async fn ten_megabyte_row() {
 
 #[tokio::test]
 async fn copy_in_and_out_round_trip() {
-    let addr = start_proxy().await;
+    let (addr, _) = start_proxy().await;
     // COPY FROM STDIN sends CopyData messages app -> Postgres; COPY TO STDOUT sends
     // them Postgres -> app. Both must survive framing unchanged.
     let script = "\
@@ -199,4 +231,53 @@ async fn copy_in_and_out_round_trip() {
         String::from_utf8_lossy(&out.stdout),
         "1\tone\n2\ttwo\n3\tthree\n"
     );
+}
+
+#[tokio::test]
+async fn trace_has_exactly_the_sql_psql_sent() {
+    // The D-035 guard: a framing or decoding bug changes or loses these strings.
+    let (addr, events) = start_proxy().await;
+    let sent = [
+        "SELECT 1",
+        "SELECT 'it''s', 'é', '\u{1F600}'",
+        "SELECT 3 AS \"x y\"",
+    ];
+    let mut args = vec!["-X", "-q"];
+    for sql in &sent {
+        args.extend(["-c", sql]);
+    }
+    run("psql", addr, &args).await;
+    let runs = events.at_least(sent.len()).await;
+    let expected: Vec<Run> = sent
+        .iter()
+        .map(|sql| Run::Query {
+            sql: sql.to_string(),
+        })
+        .collect();
+    assert_eq!(runs, expected);
+}
+
+#[tokio::test]
+async fn trace_has_every_prepared_run() {
+    let (addr, events) = start_proxy().await;
+    // Own database: pgbench_8_clients runs `pgbench -i` at the same time, and two
+    // inits in one database drop each other's tables.
+    let db = "il_prepared_test";
+    let drop = format!("DROP DATABASE IF EXISTS {db}");
+    let create = format!("CREATE DATABASE {db}");
+    run("psql", addr, &["-X", "-q", "-c", &drop, "-c", &create]).await;
+    run("pgbench", addr, &["-i", "-q", "-n", db]).await;
+    // 2 clients x 25 transactions x 7 statements, all through Bind and Execute.
+    let bench = ["-M", "prepared", "-n", "-c", "2", "-t", "25", db];
+    run("pgbench", addr, &bench).await;
+    let executes = |runs: &[Run]| {
+        runs.iter()
+            .filter(|r| matches!(r, Run::Execute { .. }))
+            .count()
+    };
+    let runs = events.at_least(350).await;
+    assert_eq!(executes(&runs), 350);
+    // Wait a little longer: there must be no extra runs either.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(executes(&events.at_least(0).await), 350);
 }

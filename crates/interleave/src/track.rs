@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::decode::{AppMessage, BIND, PARSE, QUERY};
 
 /// One statement run, ready to report.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Run {
     /// A simple Query ran.
     Query { sql: String },

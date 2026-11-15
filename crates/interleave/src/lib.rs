@@ -5,6 +5,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -13,7 +14,11 @@ use tokio::net::{TcpListener, TcpStream};
 mod decode;
 mod frame;
 mod startup;
+mod trace;
 mod track;
+
+pub use trace::{Event, TraceReceiver, TraceSender, channel as trace_channel, spawn_writer};
+pub use track::Run;
 
 use frame::Direction;
 use startup::FirstMessage;
@@ -41,6 +46,10 @@ pub struct ProxyArgs {
     /// Address of the real Postgres (a test database only, never production).
     #[arg(long, default_value = "127.0.0.1:5432")]
     pub upstream: SocketAddr,
+
+    /// File for the statement trace, one JSON object per line. Replaced on start.
+    #[arg(long, default_value = "trace.jsonl")]
+    pub trace: PathBuf,
 }
 
 /// Open the listening port. Pass port 0 to let the OS pick a free port
@@ -50,9 +59,14 @@ pub async fn bind(listen: SocketAddr) -> io::Result<TcpListener> {
 }
 
 /// Accept app connections on `listener` and relay each one to `upstream`.
+/// Every statement run goes to `trace`.
 ///
-/// Runs until the process ends. Shutdown comes in phase 1, step 9.
-pub async fn serve(listener: TcpListener, upstream: SocketAddr) -> io::Result<()> {
+/// Runs until the process ends. Shutdown comes in phase 1, step 10.
+pub async fn serve(
+    listener: TcpListener,
+    upstream: SocketAddr,
+    trace: TraceSender,
+) -> io::Result<()> {
     eprintln!(
         "interleave: listening on {}, upstream {upstream}",
         listener.local_addr()?
@@ -71,8 +85,9 @@ pub async fn serve(listener: TcpListener, upstream: SocketAddr) -> io::Result<()
         };
         next_conn += 1;
         let conn = next_conn;
+        let trace = trace.clone();
         tokio::spawn(async move {
-            if let Err(e) = relay(client, upstream, conn).await {
+            if let Err(e) = relay(client, upstream, conn, trace).await {
                 eprintln!("interleave: conn {conn} from {peer}: {e}");
             }
         });
@@ -81,7 +96,12 @@ pub async fn serve(listener: TcpListener, upstream: SocketAddr) -> io::Result<()
 
 /// Handle the startup phase, then open one upstream connection for this client
 /// and forward whole messages both ways until both sides close.
-async fn relay(mut client: TcpStream, upstream: SocketAddr, conn: u64) -> io::Result<()> {
+async fn relay(
+    mut client: TcpStream,
+    upstream: SocketAddr,
+    conn: u64,
+    trace: TraceSender,
+) -> io::Result<()> {
     // Postgres messages are small and each one waits for an answer, so Nagle's
     // algorithm only adds delay. Postgres sets TCP_NODELAY on its side too.
     client.set_nodelay(true)?;
@@ -101,7 +121,7 @@ async fn relay(mut client: TcpStream, upstream: SocketAddr, conn: u64) -> io::Re
                 frame::forward_frames(
                     &mut client_read,
                     &mut server_write,
-                    Direction::FromApp { conn }
+                    Direction::FromApp { conn, trace }
                 ),
                 frame::forward_frames(&mut server_read, &mut client_write, Direction::FromServer),
             )?;
@@ -126,6 +146,7 @@ mod tests {
         let Command::Proxy(args) = cli.command;
         assert_eq!(args.listen, "127.0.0.1:6432".parse().unwrap());
         assert_eq!(args.upstream, "127.0.0.1:5432".parse().unwrap());
+        assert_eq!(args.trace, PathBuf::from("trace.jsonl"));
     }
 
     #[test]

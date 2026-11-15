@@ -9,13 +9,14 @@ use std::io;
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::decode;
-use crate::track::{Run, Tracker};
+use crate::trace::{self, Event, TraceSender};
+use crate::track::Tracker;
 
 /// Which way a frame loop forwards. Only app messages carry SQL (D-040).
-#[derive(Clone, Copy, Debug)]
 pub enum Direction {
     /// App to Postgres, on the connection with this number (D-043).
-    FromApp { conn: u64 },
+    /// Each statement run goes to the tracer through `trace`.
+    FromApp { conn: u64, trace: TraceSender },
     /// Postgres to app.
     FromServer,
 }
@@ -60,7 +61,7 @@ where
             ));
         }
         let body = u64::from(length - 4);
-        if let Direction::FromApp { conn } = direction
+        if let Direction::FromApp { conn, trace } = &direction
             && decode::is_tracked(header[0])
         {
             if body <= decode::MAX_DECODE_BODY {
@@ -69,7 +70,7 @@ where
                 reader.read_exact(&mut buf).await?;
                 writer.write_all(&header).await?;
                 writer.write_all(&buf).await?;
-                track(&mut tracker, conn, header[0], &buf);
+                track(&mut tracker, *conn, trace, header[0], &buf).await?;
                 continue;
             }
             eprintln!(
@@ -91,9 +92,16 @@ where
     }
 }
 
-/// Decode one app message, update the tracker, and print each statement run.
-/// Temporary: step 8 sends runs to the tracer instead of stderr.
-fn track(tracker: &mut Tracker, conn: u64, kind: u8, body: &[u8]) {
+/// Decode one app message, update the tracker, and send each statement run to
+/// the tracer. Notes stay on stderr (D-051).
+async fn track(
+    tracker: &mut Tracker,
+    conn: u64,
+    trace: &TraceSender,
+    kind: u8,
+    body: &[u8],
+) -> io::Result<()> {
+    let ts_us = trace::now_us();
     let run = match decode::decode(kind, body) {
         Ok(message) => tracker.apply(message),
         Err(e) => {
@@ -103,18 +111,24 @@ fn track(tracker: &mut Tracker, conn: u64, kind: u8, body: &[u8]) {
         }
     };
     match run {
-        Some(Ok(Run::Query { sql })) => eprintln!("interleave: conn {conn}: Query: {sql}"),
-        Some(Ok(Run::Execute { statement, sql })) => {
-            eprintln!("interleave: conn {conn}: Execute {statement:?}: {sql}")
+        Some(Ok(run)) => {
+            // Waits when the channel is full, so no run is lost (D-047). If the writer
+            // has stopped, close this connection: a silent gap in the trace is worse.
+            let event = Event { ts_us, conn, run };
+            if trace.send(event).await.is_err() {
+                return Err(io::Error::other("the trace writer has stopped"));
+            }
         }
         Some(Err(note)) => eprintln!("interleave: conn {conn}: {note}"),
         None => {}
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::track::Run;
     use tokio::io::BufReader;
 
     fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
@@ -129,6 +143,19 @@ mod tests {
     /// so headers and bodies are cut at odd places.
     async fn forward(input: &[u8], chunk: usize) -> (io::Result<()>, Vec<u8>) {
         forward_dir(input, chunk, Direction::FromServer).await
+    }
+
+    /// Forward app messages with decoding on, and return the runs sent to the tracer.
+    async fn forward_app(input: &[u8], chunk: usize) -> (io::Result<()>, Vec<u8>, Vec<Event>) {
+        let (trace, mut events) = trace::channel();
+        let direction = Direction::FromApp { conn: 1, trace };
+        let (result, output) = forward_dir(input, chunk, direction).await;
+        // forward_dir dropped the sender, so this drains and then ends.
+        let mut runs = Vec::new();
+        while let Some(event) = events.recv().await {
+            runs.push(event);
+        }
+        (result, output, runs)
     }
 
     async fn forward_dir(
@@ -226,9 +253,18 @@ mod tests {
         input.extend(frame(b'Q', b"no terminating zero")); // bad: forwarded anyway
         input.extend(frame(b'B', &[0, 0, 0, 0, 0, 0, 0])); // Bind: streamed, not decoded
         for chunk in [1, 3, 4096] {
-            let (result, output) = forward_dir(&input, chunk, Direction::FromApp { conn: 1 }).await;
+            let (result, output, events) = forward_app(&input, chunk).await;
             result.expect("valid frames forward cleanly");
             assert!(output == input, "output differs from input (chunk {chunk})");
+            // Only the first Query is a run: Parse is not, the bad Query cannot be
+            // read, and the Bind has no Execute after it.
+            let runs: Vec<_> = events.into_iter().map(|e| e.run).collect();
+            assert_eq!(
+                runs,
+                [Run::Query {
+                    sql: "SELECT 1".into()
+                }]
+            );
         }
     }
 
@@ -237,7 +273,8 @@ mod tests {
         let mut body = vec![b'x'; usize::try_from(decode::MAX_DECODE_BODY).unwrap() + 1];
         body.push(0);
         let input = frame(b'Q', &body);
-        let (result, output) = forward_dir(&input, 4096, Direction::FromApp { conn: 1 }).await;
+        let (result, output, events) = forward_app(&input, 4096).await;
+        assert!(events.is_empty(), "a Query over the limit is not decoded");
         result.expect("big frame forwards cleanly");
         assert!(output == input, "big frame changed");
     }
@@ -246,7 +283,7 @@ mod tests {
     async fn end_inside_decoded_body_is_an_error() {
         let mut input = frame(b'Q', b"SELECT 1\0");
         input.truncate(input.len() - 3);
-        let (result, _) = forward_dir(&input, 8, Direction::FromApp { conn: 1 }).await;
+        let (result, _, _) = forward_app(&input, 8).await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 }
