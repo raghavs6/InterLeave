@@ -50,4 +50,5 @@ Why this order:
 - Step 6: [decode statements (Query and Parse)](phase1/step6-decode.md)
 - Step 7: [follow prepared statements (Bind and Execute)](phase1/step7-prepared.md)
 - Step 8: [the tracer writes trace.jsonl](phase1/step8-tracer.md)
-- Steps 9 to 11: a new file each, added when the step is designed.
+- Step 9: [tests with real drivers (tokio-postgres and psycopg)](phase1/step9-drivers.md)
+- Steps 10 and 11: a new file each, added when the step is designed.
