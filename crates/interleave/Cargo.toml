@@ -14,3 +14,5 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-
 [dev-dependencies]
 # Tests only: run psql/pgbench as async child processes with a time limit.
 tokio = { version = "1.54", features = ["process", "time"] }
+# Tests only: a real Rust driver through the proxy (D-052).
+tokio-postgres = "0.7"

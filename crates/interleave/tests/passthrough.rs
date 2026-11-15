@@ -10,7 +10,15 @@
 //! ```
 //!
 //! User, password and database come from the standard libpq env vars
-//! (`PGUSER`, `PGPASSWORD`, `PGDATABASE`), which `psql` and `pgbench` read themselves.
+//! (`PGUSER`, `PGPASSWORD`, `PGDATABASE`), which `psql`, `pgbench` and psycopg
+//! read themselves.
+//!
+//! The psycopg test also needs Python with psycopg (D-053):
+//!
+//! ```text
+//! pip install -r crates/interleave/tests/drivers/requirements.txt
+//! export INTERLEAVE_PYTHON=python3   # the default; point it at a venv if needed
+//! ```
 
 use std::net::SocketAddr;
 use std::process::Output;
@@ -280,4 +288,129 @@ async fn trace_has_every_prepared_run() {
     // Wait a little longer: there must be no extra runs either.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(executes(&events.at_least(0).await), 350);
+}
+
+/// Kind and SQL of a run, without the statement name: names are each driver's
+/// own choice and change between versions (D-054).
+fn kind_and_sql(run: &Run) -> (&'static str, &str) {
+    match run {
+        Run::Query { sql } => ("query", sql),
+        Run::Execute { sql, .. } => ("execute", sql),
+    }
+}
+
+/// The prepared statement name of an Execute run ("" is the unnamed statement).
+fn statement_name(run: &Run) -> &str {
+    match run {
+        Run::Execute { statement, .. } => statement,
+        Run::Query { .. } => panic!("expected an Execute run, got {run:?}"),
+    }
+}
+
+#[tokio::test]
+async fn tokio_postgres_runs_are_traced() {
+    let (addr, events) = start_proxy().await;
+    let user = std::env::var("PGUSER").unwrap_or_else(|_| "postgres".into());
+    let config = format!("host={} port={} user={user}", addr.ip(), addr.port());
+    let (client, connection) = tokio_postgres::connect(&config, tokio_postgres::NoTls)
+        .await
+        .expect("tokio-postgres connects through the proxy");
+    // The connection future does the socket I/O; it ends when `client` is dropped.
+    let io = tokio::spawn(connection);
+
+    let row = client
+        .query_one("SELECT $1::int + 1", &[&41i32])
+        .await
+        .expect("query with a binary value");
+    assert_eq!(row.get::<_, i32>(0), 42);
+    let stmt = client.prepare("SELECT $1::text").await.expect("prepare");
+    for i in 0..3 {
+        client
+            .query(&stmt, &[&format!("v{i}")])
+            .await
+            .expect("run prepared");
+    }
+    // Started together: the driver pipelines them, in an order of its choosing.
+    let (a, b, c) = tokio::join!(
+        client.query_one("SELECT 1::int", &[]),
+        client.query_one("SELECT 2::int", &[]),
+        client.query_one("SELECT 3::int", &[]),
+    );
+    for (row, want) in [(a, 1), (b, 2), (c, 3)] {
+        assert_eq!(row.expect("pipelined query").get::<_, i32>(0), want);
+    }
+    client
+        .batch_execute("SELECT 'simple'; SELECT 'two'")
+        .await
+        .expect("simple query with two statements");
+    drop(client);
+    io.await.expect("connection task").expect("clean close");
+
+    let runs = events.at_least(8).await;
+    assert_eq!(runs.len(), 8, "runs: {runs:?}");
+    let pairs: Vec<_> = runs.iter().map(kind_and_sql).collect();
+    assert_eq!(pairs[0], ("execute", "SELECT $1::int + 1"));
+    assert_eq!(pairs[1..4], [("execute", "SELECT $1::text"); 3]);
+    let mut group = pairs[4..7].to_vec();
+    group.sort();
+    assert_eq!(
+        group,
+        [
+            ("execute", "SELECT 1::int"),
+            ("execute", "SELECT 2::int"),
+            ("execute", "SELECT 3::int")
+        ]
+    );
+    // One Query message holds both statements; the analyzer splits them later.
+    assert_eq!(pairs[7], ("query", "SELECT 'simple'; SELECT 'two'"));
+    // tokio-postgres names every statement.
+    assert!(runs[..7].iter().all(|r| !statement_name(r).is_empty()));
+}
+
+#[tokio::test]
+async fn psycopg_runs_are_traced() {
+    let (addr, events) = start_proxy().await;
+    let python = std::env::var("INTERLEAVE_PYTHON").unwrap_or_else(|_| "python3".into());
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/drivers/psycopg_script.py"
+    );
+    let child = Command::new(&python)
+        .args([script, &addr.port().to_string()])
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(CLIENT_TIMEOUT, child)
+        .await
+        .unwrap_or_else(|_| panic!("psycopg script took longer than {CLIENT_TIMEOUT:?}"))
+        .unwrap_or_else(|e| {
+            panic!(
+                "could not run {python:?}: {e}. Install Python and \
+                 `pip install -r crates/interleave/tests/drivers/requirements.txt`, \
+                 or set INTERLEAVE_PYTHON to a Python that has psycopg"
+            )
+        });
+    assert!(
+        out.status.success(),
+        "psycopg script failed: {}\nstderr: {}\n(needs psycopg: \
+         pip install -r crates/interleave/tests/drivers/requirements.txt)",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let runs = events.at_least(16).await;
+    let pairs: Vec<_> = runs.iter().map(kind_and_sql).collect();
+    let mut expected = vec![
+        ("query", "BEGIN"),
+        ("query", "SELECT 1"),
+        ("execute", "SELECT $1::int + 1"),
+    ];
+    expected.extend([("execute", "SELECT $1::text"); 6]);
+    expected.extend([("execute", "SELECT $1::int * 2"); 3]); // the pipeline
+    expected.extend([("execute", "SELECT $1::int"); 3]); // executemany
+    expected.push(("query", "COMMIT"));
+    assert_eq!(pairs, expected);
+    // psycopg uses the unnamed statement 5 times, then prepares a named one.
+    let names: Vec<_> = runs[3..9].iter().map(statement_name).collect();
+    assert!(names[..5].iter().all(|n| n.is_empty()), "names: {names:?}");
+    assert!(!names[5].is_empty(), "names: {names:?}");
 }
