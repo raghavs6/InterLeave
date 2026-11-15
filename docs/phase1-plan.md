@@ -29,10 +29,11 @@ Each step has its own file in [`docs/phase1/`](phase1/). The file holds the step
  7. Follow prepared statements     -> verify: `pgbench -M prepared -t 50` reports 350 runs, not 7
  8. Tracer writes trace.jsonl       -> verify: one JSON line per statement, for psql and pgbench
  9. Extended protocol tests         -> verify: `pgbench -M extended` and `-M prepared`, tokio-postgres
-10. Shutdown and failure paths      -> verify: Ctrl-C, client drops, Postgres drops; no hung tasks
-11. Phase PR                        -> verify: fmt, clippy, tests clean; PR explains D-numbers
+10. Failure paths                  -> verify: client drops, Postgres drops, silent clients; no hung tasks, no false errors
+11. Clean shutdown                 -> verify: Ctrl-C and SIGTERM stop the proxy and flush the whole trace
+12. Phase PR                        -> verify: fmt, clippy, tests clean; PR explains D-numbers
 
-(Steps 7 and 8 were one step until step 6 showed that prepared statements need their own step. See D-044.)
+(Steps 7 and 8 were one step until step 6 showed that prepared statements need their own step. See D-044. Steps 10 and 11 were one step; see D-056.)
 ```
 
 Why this order:
@@ -51,4 +52,5 @@ Why this order:
 - Step 7: [follow prepared statements (Bind and Execute)](phase1/step7-prepared.md)
 - Step 8: [the tracer writes trace.jsonl](phase1/step8-tracer.md)
 - Step 9: [tests with real drivers (tokio-postgres and psycopg)](phase1/step9-drivers.md)
-- Steps 10 and 11: a new file each, added when the step is designed.
+- Step 10: [failure paths](phase1/step10-failure-paths.md)
+- Steps 11 and 12: a new file each, added when the step is designed.
