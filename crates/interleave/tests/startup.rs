@@ -12,6 +12,9 @@ const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
 /// GSSENCRequest: length 8, code 80877104 (0x04d21630).
 const GSSENC_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x30];
 
+/// Startup time limit for these tests: shorter than the 1 s that `exchange` waits.
+const STARTUP_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// Start a proxy whose upstream refuses connections, to prove no Postgres is involved.
 async fn start_proxy() -> SocketAddr {
     let listener = interleave::bind("127.0.0.1:0".parse().expect("valid literal address"))
@@ -23,7 +26,14 @@ async fn start_proxy() -> SocketAddr {
     let nowhere = "127.0.0.1:1".parse().expect("valid literal address");
     // No statement ever runs here, so nothing is sent and the receiver can go.
     let (trace, _) = interleave::trace_channel();
-    tokio::spawn(interleave::serve(listener, nowhere, trace));
+    let (errors, _) = interleave::error_channel();
+    tokio::spawn(interleave::serve(
+        listener,
+        nowhere,
+        STARTUP_TIMEOUT,
+        trace,
+        errors,
+    ));
     addr
 }
 
@@ -74,4 +84,41 @@ async fn direct_tls_hello_is_closed_without_reply() {
     // A TLS ClientHello starts with 0x16 0x03.
     let hello = [0x16, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00, 0x01, 0xfc];
     assert_eq!(exchange(&hello).await, b"");
+}
+
+/// Connect, send `bytes`, and return how long the proxy took to close the connection
+/// (read returns 0 or an error). Fails if it is still open after 3 s.
+async fn time_to_close(bytes: &[u8]) -> Duration {
+    let mut conn = TcpStream::connect(start_proxy().await)
+        .await
+        .expect("proxy accepts");
+    conn.write_all(bytes).await.expect("write to proxy");
+    let start = std::time::Instant::now();
+    let mut buf = [0u8; 64];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(3), conn.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return start.elapsed(),
+            Ok(Ok(_)) => continue, // the "N" answer; keep waiting for the close
+            Err(_) => panic!("proxy kept a silent client open for more than 3 s"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn silent_client_is_closed_after_startup_timeout() {
+    let waited = time_to_close(&[]).await;
+    assert!(
+        waited >= Duration::from_millis(250) && waited < Duration::from_secs(1),
+        "closed after {waited:?}, expected about {STARTUP_TIMEOUT:?}"
+    );
+}
+
+#[tokio::test]
+async fn ssl_request_then_silence_is_closed_after_startup_timeout() {
+    // The timeout covers the whole startup phase, not only the first bytes.
+    let waited = time_to_close(&SSL_REQUEST).await;
+    assert!(
+        waited >= Duration::from_millis(250) && waited < Duration::from_secs(1),
+        "closed after {waited:?}, expected about {STARTUP_TIMEOUT:?}"
+    );
 }

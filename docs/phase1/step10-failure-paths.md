@@ -81,3 +81,20 @@ I will use the recommended option unless you prefer the other.
 
 ## DECISIONS.md entries this step adds
 D-056 (split old step 10: failure paths now, shutdown in step 11), D-057 (a write to a peer that already finished sending is a normal close; `join!` instead of `try_join!`), D-058 (startup timeout flag, default 60 s like `authentication_timeout`), D-059 (connection errors also go to a channel tests can read).
+
+## Step 10 result (2026-11-15)
+- **Code** (`crates/interleave/src/lib.rs`, `src/main.rs`, `src/frame.rs`):
+  - `--startup-timeout` flag (D-058), with a unit test for fractions and bad values.
+  - `ConnError` and `error_channel` (D-059). `main` prints the errors.
+  - How a connection ends (D-057): `select!` over the two loops, and the "app is gone" rules.
+  - The frame loop treats a reset between messages as an end of stream. Two new unit tests: a reset after whole messages is `Ok`, and a reset at every cut point inside a message is an error.
+- **New tests:** `tokio_postgres_close_is_not_an_error`, `client_killed_mid_query_frees_postgres`, `postgres_drop_mid_transaction_reaches_client`, `idle_after_login_is_not_closed` (in `tests/passthrough.rs`), `silent_client_is_closed_after_startup_timeout` and `ssl_request_then_silence_is_closed_after_startup_timeout` (in `tests/startup.rs`).
+- **Changes from the design above:**
+  1. `select!`, not `join!`. `join!` can hang when the app resets in the middle of a message while Postgres is idle.
+  2. My first version of the tokio-postgres test passed even with the fix removed. It waited for the driver's connection task, and that task reads the answers. So I changed the test to the real program shape: tokio-postgres on its own runtime, and the runtime stops at the end, like the end of `#[tokio::main]`. Now the test fails without the fix (2 or 3 `Broken pipe` errors out of 3 connections).
+  3. The stress runs found two more timing cases (the Postgres loop fails first; a reset instead of an end of stream). D-057 lists all three and how each is handled.
+- **Test settings:** the end-to-end tests use a 1 s startup timeout. The idle test waits 2 s. The startup tests use 300 ms.
+- **Client killed mid-query:** after `kill -KILL` of psql during `pg_sleep(2)`, its server process left `pg_stat_activity` within 5 s. So no Postgres connection leaks.
+- **Postgres drop mid-transaction:** psql exits at once with `terminating connection due to administrator command`, not after the 10 s sleep. The proxy reports no error.
+- **Break on purpose:** peer-gone rule off makes the tokio-postgres test fail; startup timeout ×1000 makes both silent-client tests fail. Both undone.
+- **Stable:** `tokio_postgres_close_is_not_an_error` passed 30 runs in a row (90 connections). 5 full `cargo test` runs in a row: 35 unit, 14 end-to-end, 7 startup tests, all passing. fmt and clippy clean.

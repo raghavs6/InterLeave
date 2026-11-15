@@ -6,10 +6,12 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 
 mod decode;
 mod frame;
@@ -50,6 +52,40 @@ pub struct ProxyArgs {
     /// File for the statement trace, one JSON object per line. Replaced on start.
     #[arg(long, default_value = "trace.jsonl")]
     pub trace: PathBuf,
+
+    /// Seconds a new client has to finish the startup phase (TLS question and
+    /// first message). The default matches Postgres's `authentication_timeout`.
+    #[arg(long, default_value = "60", value_parser = parse_seconds)]
+    pub startup_timeout: Duration,
+}
+
+/// Parse a positive number of seconds, for example `60` or `0.3`.
+fn parse_seconds(text: &str) -> Result<Duration, String> {
+    let seconds: f64 = text
+        .parse()
+        .map_err(|e| format!("{text:?} is not a number: {e}"))?;
+    Duration::try_from_secs_f64(seconds)
+        .ok()
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| format!("{text:?} must be a positive number of seconds"))
+}
+
+/// A connection that ended with an error. `serve` sends these to a channel so
+/// that `main` prints them and tests can check them (D-059).
+#[derive(Debug)]
+pub struct ConnError {
+    pub conn: u64,
+    pub peer: SocketAddr,
+    pub error: io::Error,
+}
+
+pub type ErrorSender = mpsc::UnboundedSender<ConnError>;
+pub type ErrorReceiver = mpsc::UnboundedReceiver<ConnError>;
+
+/// Make the channel for connection errors. Unbounded: there is at most one
+/// error per connection, so it cannot grow faster than connections are accepted.
+pub fn error_channel() -> (ErrorSender, ErrorReceiver) {
+    mpsc::unbounded_channel()
 }
 
 /// Open the listening port. Pass port 0 to let the OS pick a free port
@@ -59,13 +95,16 @@ pub async fn bind(listen: SocketAddr) -> io::Result<TcpListener> {
 }
 
 /// Accept app connections on `listener` and relay each one to `upstream`.
-/// Every statement run goes to `trace`.
+/// Every statement run goes to `trace`; every connection that fails goes to `errors`.
+/// A client that does not finish the startup phase within `startup_timeout` is closed.
 ///
-/// Runs until the process ends. Shutdown comes in phase 1, step 10.
+/// Runs until the process ends. Shutdown comes in phase 1, step 11.
 pub async fn serve(
     listener: TcpListener,
     upstream: SocketAddr,
+    startup_timeout: Duration,
     trace: TraceSender,
+    errors: ErrorSender,
 ) -> io::Result<()> {
     eprintln!(
         "interleave: listening on {}, upstream {upstream}",
@@ -86,9 +125,11 @@ pub async fn serve(
         next_conn += 1;
         let conn = next_conn;
         let trace = trace.clone();
+        let errors = errors.clone();
         tokio::spawn(async move {
-            if let Err(e) = relay(client, upstream, conn, trace).await {
-                eprintln!("interleave: conn {conn} from {peer}: {e}");
+            if let Err(error) = relay(client, upstream, startup_timeout, conn, trace).await {
+                // If nobody listens for errors (a test that does not care), drop it.
+                let _ = errors.send(ConnError { conn, peer, error });
             }
         });
     }
@@ -99,6 +140,7 @@ pub async fn serve(
 async fn relay(
     mut client: TcpStream,
     upstream: SocketAddr,
+    startup_timeout: Duration,
     conn: u64,
     trace: TraceSender,
 ) -> io::Result<()> {
@@ -106,7 +148,16 @@ async fn relay(
     // algorithm only adds delay. Postgres sets TCP_NODELAY on its side too.
     client.set_nodelay(true)?;
     // Finish the TLS question first, so a client that only asks never costs a Postgres connection.
-    let first = startup::read_first_message(&mut client).await?;
+    // Only the startup phase has a time limit. After login a connection may idle
+    // for hours in an app's pool, and that is normal (D-058).
+    let first = tokio::time::timeout(startup_timeout, startup::read_first_message(&mut client))
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("client did not finish startup within {startup_timeout:?}"),
+            )
+        })??;
     let mut server = TcpStream::connect(upstream).await?;
     server.set_nodelay(true)?;
     match first {
@@ -117,19 +168,53 @@ async fn relay(
             let (server_read, mut server_write) = server.split();
             let mut client_read = BufReader::new(client_read);
             let mut server_read = BufReader::new(server_read);
-            tokio::try_join!(
-                frame::forward_frames(
-                    &mut client_read,
-                    &mut server_write,
-                    Direction::FromApp { conn, trace }
-                ),
-                frame::forward_frames(&mut server_read, &mut client_write, Direction::FromServer),
-            )?;
+            let to_server = frame::forward_frames(
+                &mut client_read,
+                &mut server_write,
+                Direction::FromApp { conn, trace },
+            );
+            let to_client =
+                frame::forward_frames(&mut server_read, &mut client_write, Direction::FromServer);
+            tokio::pin!(to_server, to_client);
+            // How the two directions end (D-057):
+            tokio::select! {
+                result = &mut to_server => {
+                    // The app finished sending (or failed). On failure, stop now:
+                    // dropping `to_client` closes both sockets.
+                    result?;
+                    // Postgres still answers what the app sent. If the app has
+                    // already hung up, forwarding that answer fails, and that is a
+                    // normal close, not an error.
+                    match to_client.await {
+                        Err(e) if peer_gone(&e) => {}
+                        other => other?,
+                    }
+                }
+                result = &mut to_client => match result {
+                    // Forwarding an answer failed because the app is gone. The app
+                    // may have finished sending first, and its loop has not seen
+                    // the end yet. Its socket is dead, so that loop ends at once:
+                    // it decides if this was a normal close or an error.
+                    Err(e) if peer_gone(&e) => to_server.await?,
+                    // Postgres closed (or failed): the session is over, so close the app too.
+                    other => other?,
+                },
+            }
         }
         // Postgres reads the cancel key, acts on it, and closes. Nothing comes back.
         FirstMessage::Cancel(bytes) => server.write_all(&bytes).await?,
     }
     Ok(())
+}
+
+/// The other end of a socket is gone: writing to it failed for that reason.
+fn peer_gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    )
 }
 
 #[cfg(test)]
@@ -147,6 +232,21 @@ mod tests {
         assert_eq!(args.listen, "127.0.0.1:6432".parse().unwrap());
         assert_eq!(args.upstream, "127.0.0.1:5432".parse().unwrap());
         assert_eq!(args.trace, PathBuf::from("trace.jsonl"));
+        assert_eq!(args.startup_timeout, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn startup_timeout_accepts_fractions_and_rejects_nonsense() {
+        let cli =
+            parse(&["interleave", "proxy", "--startup-timeout", "0.3"]).expect("0.3 is valid");
+        let Command::Proxy(args) = cli.command;
+        assert_eq!(args.startup_timeout, Duration::from_millis(300));
+        for bad in ["0", "-1", "soon", "inf", "NaN"] {
+            assert!(
+                parse(&["interleave", "proxy", "--startup-timeout", bad]).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
     }
 
     #[test]
