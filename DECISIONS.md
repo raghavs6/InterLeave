@@ -628,3 +628,50 @@ Rules (also in `AGENTS.md`, section 2):
   - A required flag with no default: `interleave proxy` should work with no flags.
   - Notes as trace lines: possible later if the analyzer needs to know about gaps.
 - **Learn:** Separate data from diagnostics. Each gets its own channel and its own reader.
+
+## D-052: tokio-postgres as a dev-dependency for driver tests
+
+- **Date:** 2026-11-15
+- **Status:** Accepted
+- **Decision:** Add `tokio-postgres` 0.7 as a dev-dependency (tests only). The test `tokio_postgres_runs_are_traced` connects through the proxy and runs: a query with a binary value, a prepared statement 3 times, 3 queries started together with `tokio::join!`, and a simple query with two statements. Raghav signed off on 2026-11-15.
+- **Why:** It is the main Rust driver and is already in the stack for phase 5's side connection (D-006). Its style differs from psycopg: it names every statement (`s0`, `s1`, ...), sends values in binary, and pipelines queries that are started together. A probe before the test showed all 8 runs traced correctly.
+- **Rejected:**
+  - Hand-written protocol messages in the test: tests our idea of the protocol, not a real driver's.
+  - A normal dependency now: the proxy does not use it until phase 5.
+- **Learn:** Test with clients whose habits differ from each other. Each one exercises a different path through the same code.
+
+## D-053: Test psycopg from cargo test through a small Python script; never skip
+
+- **Date:** 2026-11-15
+- **Status:** Accepted
+- **Decision:** `crates/interleave/tests/drivers/psycopg_script.py` (about 20 lines) runs a fixed set of queries with psycopg 3. `requirements.txt` next to it pins `psycopg[binary]==3.3.9`. The Rust test `psycopg_runs_are_traced` starts the proxy, runs the script with the Python named by `INTERLEAVE_PYTHON` (default `python3`) and a 20 s limit, then checks the trace. If Python or psycopg is missing, the test fails with the install command.
+- **Why:** psycopg is the driver under FastAPI and Django, our first users' stack. It uses the extended protocol with automatic prepare (named after the 5th run) and supports pipeline mode, which `strace` showed sending three `P B D E` groups, then `S H`, before reading any answer. Running it as a child process matches how we run psql and pgbench (D-028). Failing instead of skipping keeps "green means it ran" (D-026). Checked: with `INTERLEAVE_PYTHON=/nonexistent` the test fails with "could not run ... Install Python and pip install -r ...", and with a Python that lacks psycopg it fails with `ModuleNotFoundError` and the same hint.
+- **Exception noted:** AGENTS.md says Python only for the example app and a pytest helper later. This test script is a small, deliberate exception, for the reason above.
+- **Rejected:**
+  - A pytest suite now: more setup; the Rust test already starts the proxy and reads the trace.
+  - Wait for the example app (phase 2): the extended protocol would go untested by a Python driver until then.
+  - Skip when psycopg is missing: a green run that tested nothing.
+- **Learn:** Drive a test from the language that owns the system under test, and call out to other languages as plain child processes.
+
+## D-054: Driver tests check (kind, SQL) in order; names are not compared; concurrent groups are sets
+
+- **Date:** 2026-11-15
+- **Status:** Accepted
+- **Decision:** Each driver test compares the trace's list of (kind, SQL) runs with the expected list, in order. Statement names are checked only as "unnamed or named" (tokio-postgres: all named; psycopg: 5 unnamed, then named). Runs that the driver starts at the same time (the tokio-postgres `join!` of 3) are compared as a sorted group.
+- **Why:** Names like `_pg3_0` or `s4` are each driver's internal choice and can change between versions; comparing them makes tests break for no real reason. In a probe, the 3 joined tokio-postgres queries arrived as 1, 3, 2: the driver sends them when its futures are ready, so their order is not fixed. A count alone cannot catch a wrong SQL or kind, so we compare the pairs.
+- **Checked:** break on purpose (the tracker never remembers a Bind's portal): both driver tests and the pgbench prepared test failed; the other 7 passed. 5 full runs in a row passed.
+- **Rejected:**
+  - Compare exact statement names: brittle.
+  - Compare only counts: misses wrong SQL.
+  - Compare the joined group in order: flaky.
+- **Learn:** Assert on what the system promises, not on details the other party is free to change.
+
+## D-055: pgx and Prisma later
+
+- **Date:** 2026-11-15
+- **Status:** Accepted
+- **Decision:** Phase 1 tests psql, pgbench, tokio-postgres and psycopg. pgx (Go) and Prisma (Node) come later, when CI runs more toolchains or a real app needs them.
+- **Why:** psycopg (libpq-based, automatic prepare, pipeline mode) and tokio-postgres (native, named statements, binary values) already cover the two main driver styles. Each extra driver needs its own toolchain in every test environment.
+- **Rejected:**
+  - All four now: more setup than phase 1 needs.
+- **Learn:** Cover the distinct behaviours first, then add clients when a user needs them.

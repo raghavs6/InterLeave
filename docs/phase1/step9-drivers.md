@@ -78,3 +78,13 @@ psycopg <── proxy:  1 2 T D C  1 2 T D C  1 2 T D C  Z      (all answers, in
 
 ## DECISIONS.md entries this step adds
 D-052 (tokio-postgres as a dev-dependency), D-053 (psycopg through a Python script run by `cargo test`, never skipped), D-054 (check (kind, SQL) in order; names not compared; concurrent groups as sets), D-055 (pgx and Prisma later).
+
+## Step 9 result (2026-11-15)
+- **New tests** in `crates/interleave/tests/passthrough.rs`: `tokio_postgres_runs_are_traced` and `psycopg_runs_are_traced`, plus `tests/drivers/psycopg_script.py` and `tests/drivers/requirements.txt`. `tokio-postgres` is a dev-dependency (D-052).
+- **tokio-postgres:** 8 runs. The first 4 in order (`SELECT $1::int + 1`, then 3 × `SELECT $1::text`), the 3 joined queries as a set, then one Query run with both batch statements. All 7 Execute runs use named statements.
+- **psycopg:** exactly the 16 expected runs in order: `BEGIN`, `SELECT 1`, `SELECT $1::int + 1`, 6 × `SELECT $1::text` (5 unnamed, then named), 3 pipeline runs, 3 `executemany` runs, `COMMIT`.
+- **Missing Python** (`INTERLEAVE_PYTHON=/nonexistent`): the test fails with the install message. **Python without psycopg:** it fails with `ModuleNotFoundError` and the same hint.
+- **Break on purpose** (the tracker never remembers a portal): both driver tests and `trace_has_every_prepared_run` fail; the 7 others pass. Then undone.
+- **Stable:** 5 full `cargo test` runs in a row: 32 unit tests, 10 end-to-end tests, 5 startup tests, all passing. fmt and clippy clean.
+- **Where the helpers live:** I added the driver tests to `passthrough.rs` instead of a new test file, so they reuse its helpers (`start_proxy`, `Events`) without a shared module. A shared `tests/common` module would need `#[allow(dead_code)]` in every file that uses only part of it.
+- Still open for step 10: the `Broken pipe` message when tokio-postgres closes its connection.
