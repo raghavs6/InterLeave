@@ -21,7 +21,9 @@ async fn start_proxy() -> SocketAddr {
         .local_addr()
         .expect("bound listener has an address");
     let nowhere = "127.0.0.1:1".parse().expect("valid literal address");
-    tokio::spawn(interleave::serve(listener, nowhere));
+    // No statement ever runs here, so nothing is sent and the receiver can go.
+    let (trace, _) = interleave::trace_channel();
+    tokio::spawn(interleave::serve(listener, nowhere, trace));
     addr
 }
 

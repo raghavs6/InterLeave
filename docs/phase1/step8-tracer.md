@@ -81,3 +81,15 @@ conn 3 task ─┘                 (full? sender waits)          adds seq, write
 
 ## DECISIONS.md entries this step adds
 D-047 (bounded channel to one writer; never drop), D-048 (writer on the blocking pool with BufWriter, flush when idle), D-049 (JSON Lines with serde and serde_json; fields), D-050 (wall-clock `ts_us` plus `seq`), D-051 (`--trace` flag, truncate; notes stay on stderr).
+
+## Step 8 result (2026-11-15)
+- **New module `src/trace.rs`:** the channel, the writer, and the JSON line. `serve` takes a `TraceSender`; `main` starts the writer from `--trace`. Two new crates: `serde` and `serde_json` (signed off, D-049).
+- **Unit tests (2 new):** the writer turns 3 events (one SQL with `"`, a new line and `é`) into 3 valid JSON lines with `seq` 1, 2, 3, and stops when the senders drop; a bad path fails at start.
+- **Frame tests:** the app-direction tests now also check the runs sent to the tracer (only the readable Query is a run; Parse and a lone Bind are not; a Query over 16 MiB sends nothing).
+- **End-to-end tests (2 new, the D-035 guard):**
+  - psql sends `SELECT 1`, `SELECT 'it''s', 'é', '😀'` and `SELECT 3 AS "x y"`. The tracer gets exactly those 3 strings, in order.
+  - `pgbench -M prepared -c 2 -t 25` gives exactly 350 execute runs, and no extra ones 200 ms later.
+- **By hand:** `interleave proxy --trace /tmp/ilpg/t.jsonl` with psql and `pgbench -M prepared -c 8 -j 2 -t 100` (800/800 transactions, 0 failed): 5,603 lines (5,600 execute = 800 × 7, plus 3 queries), every line parses with `jq`, `seq` is 1 to 5,603 with no gaps, 10 connections, each connection's statements in the right order, and an old line in the file was gone (truncated).
+- **Break on purpose (body length off by one):** in step 5 all end-to-end tests still passed. Now **7 of 8 fail**, including both trace tests. The 8th (`sslmode=require`) never gets past the startup phase, so it cannot see framing. The D-035 gap is closed.
+- **A test bug I hit and fixed:** the new pgbench test first ran `pgbench -i` in the same database as `pgbench_8_clients`. When cargo ran them in parallel, one init dropped the other's tables (`relation "pgbench_branches" does not exist`). Postgres's statement log showed both inits in `db=postgres`. The new test now uses its own database, `il_prepared_test`. 5 full runs in a row passed.
+- All 45 tests pass. fmt and clippy clean.
