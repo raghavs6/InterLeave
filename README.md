@@ -27,12 +27,10 @@ If your code is safe (for example it uses `SELECT ... FOR UPDATE`), request B wa
 Early. Nothing is ready to use yet.
 
 - Done: project plan, rules, and decision log.
-- In progress: phase 1, a proxy that passes all traffic through and logs every SQL statement. This work is on the `phase-1-proxy` branch and reaches `main` when the phase is done.
+- Done: phase 1, a proxy that passes all traffic through and writes every SQL statement to `trace.jsonl`.
 - Later: find risky reads, the gate, the bug check, and reports. See the build plan in [PROJECT.md](PROJECT.md).
 
 ## Build and run (phase 1)
-
-These steps work on the `phase-1-proxy` branch now, and on `main` after the phase 1 PR merges.
 
 You need Rust (install it from https://rustup.rs) and a Postgres test database on port 5432.
 
@@ -46,6 +44,8 @@ cargo run --release -p interleave -- proxy --listen 127.0.0.1:6432 --upstream 12
 # In another terminal, connect through the proxy
 psql -h 127.0.0.1 -p 6432 -U postgres -c 'SELECT 1'
 ```
+
+The proxy writes one JSON line per statement to `trace.jsonl` (change it with `--trace`). Press Ctrl-C to stop it; it writes every queued line before it exits. Run `interleave proxy --help` for all flags.
 
 To use it with your app, change only the database port in your app's settings, from 5432 to 6432.
 
