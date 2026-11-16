@@ -1,0 +1,68 @@
+# InterLeave
+
+InterLeave finds race bugs in web backends that use Postgres. It makes each bug happen on every run, not one run in 50. You do not change your app's code.
+
+## The problem in one example
+
+A shop app has a coupon, `SAVE10`, that a customer can use one time only. The redeem request reads the coupon ("is it used?"), sees "no", and then saves the redemption. If two requests read at the same moment, both see "no". The coupon is used two times.
+
+Tests rarely catch this. The bad timing is a few milliseconds wide, so it happens only sometimes.
+
+## How InterLeave works
+
+InterLeave is a proxy: a middleman between your app and Postgres. Your app connects to InterLeave as if it is the database. InterLeave passes every message on to Postgres.
+
+```text
+your app ──SQL──> InterLeave (port 6432) ──SQL──> Postgres (port 5432, test copy only)
+```
+
+Because it sits in the middle, InterLeave can hold one message. It holds request A right after its read, and lets request B read too. Now both requests have seen "not used". The bug happens every time. InterLeave then checks the data and writes a report with the steps and a suggested fix.
+
+If your code is safe (for example it uses `SELECT ... FOR UPDATE`), request B waits for A's lock. InterLeave sees the wait and lets A go. The report says "safe".
+
+**Use a test database only. Never point InterLeave at production.**
+
+## Status
+
+Early. Nothing is ready to use yet.
+
+- Done: project plan, rules, and decision log.
+- In progress: phase 1, a proxy that passes all traffic through and logs every SQL statement. This work is on the `phase-1-proxy` branch and reaches `main` when the phase is done.
+- Later: find risky reads, the gate, the bug check, and reports. See the build plan in [PROJECT.md](PROJECT.md).
+
+## Build and run (phase 1)
+
+These steps work on the `phase-1-proxy` branch now, and on `main` after the phase 1 PR merges.
+
+You need Rust (install it from https://rustup.rs) and a Postgres test database on port 5432.
+
+```sh
+# Build
+cargo build --release
+
+# Start the proxy: listen on 6432, send traffic to Postgres on 5432
+cargo run --release -p interleave -- proxy --listen 127.0.0.1:6432 --upstream 127.0.0.1:5432
+
+# In another terminal, connect through the proxy
+psql -h 127.0.0.1 -p 6432 -U postgres -c 'SELECT 1'
+```
+
+To use it with your app, change only the database port in your app's settings, from 5432 to 6432.
+
+## Learn more
+
+- [PROJECT.md](PROJECT.md): what InterLeave is, who it is for, what v1 includes, and the build plan.
+- [DECISIONS.md](DECISIONS.md): every decision we made, why, and the options we did not pick.
+- [AGENTS.md](AGENTS.md): how AI agents work in this repo.
+
+## Research
+
+InterLeave builds on this paper:
+
+Todd Warszawski and Peter Bailis. **"ACIDRain: Concurrency-Related Attacks on Database-Backed Web Applications."** In *Proceedings of the 2017 ACM International Conference on Management of Data (SIGMOD '17)*. ACM, 2017. https://doi.org/10.1145/3035918.3064037
+
+The paper found these race bugs in real open-source shop apps. InterLeave turns the idea into a tool that forces each bug on every run and works in CI.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
