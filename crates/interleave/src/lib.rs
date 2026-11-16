@@ -3,6 +3,7 @@
 //! The proxy logic lives in this library so that tests in `tests/` can call it.
 //! `main.rs` only parses flags and calls into here.
 
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ use clap::{Args, Parser, Subcommand};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 mod decode;
 mod frame;
@@ -98,13 +100,16 @@ pub async fn bind(listen: SocketAddr) -> io::Result<TcpListener> {
 /// Every statement run goes to `trace`; every connection that fails goes to `errors`.
 /// A client that does not finish the startup phase within `startup_timeout` is closed.
 ///
-/// Runs until the process ends. Shutdown comes in phase 1, step 11.
+/// Runs until `shutdown` finishes. Then it stops accepting, closes every open
+/// connection, and returns once all connection tasks have ended (D-060). At that
+/// point this function has dropped every clone of `trace` it made.
 pub async fn serve(
     listener: TcpListener,
     upstream: SocketAddr,
     startup_timeout: Duration,
     trace: TraceSender,
     errors: ErrorSender,
+    shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
     eprintln!(
         "interleave: listening on {}, upstream {upstream}",
@@ -113,26 +118,42 @@ pub async fn serve(
     // Connection numbers for log and trace lines (D-043). Only this loop touches
     // the counter, so a plain integer is enough.
     let mut next_conn: u64 = 0;
+    // Every connection task, so shutdown can stop them all and wait for them.
+    let mut tasks = JoinSet::new();
+    tokio::pin!(shutdown);
     loop {
-        let (client, peer) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(e) => {
-                // One failed accept (for example, too many open files) must not stop the proxy.
-                eprintln!("interleave: accept failed: {e}");
-                continue;
-            }
+        let (client, peer) = tokio::select! {
+            () = &mut shutdown => break,
+            accepted = listener.accept() => match accepted {
+                Ok(pair) => pair,
+                Err(e) => {
+                    // One failed accept (for example, too many open files) must not stop the proxy.
+                    eprintln!("interleave: accept failed: {e}");
+                    continue;
+                }
+            },
+            // Remove tasks that have ended, so the set does not grow forever.
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
         };
         next_conn += 1;
         let conn = next_conn;
         let trace = trace.clone();
         let errors = errors.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             if let Err(error) = relay(client, upstream, startup_timeout, conn, trace).await {
                 // If nobody listens for errors (a test that does not care), drop it.
                 let _ = errors.send(ConnError { conn, peer, error });
             }
         });
     }
+    // No new connections from here on.
+    drop(listener);
+    // Close open connections at once, like Postgres's fast shutdown (D-060).
+    // An aborted task stops at its next `.await` and drops its sockets and its
+    // trace sender. Aborted connections are not errors, so nothing is reported.
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    Ok(())
 }
 
 /// Handle the startup phase, then open one upstream connection for this client
