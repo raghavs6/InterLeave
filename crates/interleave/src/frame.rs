@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::decode;
 use crate::trace::{self, Event, TraceSender};
-use crate::track::Tracker;
+use crate::track::{Run, Tracker};
 
 /// Which way a frame loop forwards. Only app messages carry SQL (D-040).
 pub enum Direction {
@@ -75,9 +75,26 @@ where
                 // Capped at 16 MiB just above, so this allocation is bounded.
                 let mut buf = vec![0u8; body as usize];
                 reader.read_exact(&mut buf).await?;
+                // Reserve the trace line's place before forwarding, so no `.await`
+                // sits between "forwarded" and "line queued". An abort at shutdown
+                // can then never forward a statement without its line (D-061).
+                // Waits when the channel is full, so no run is lost (D-047). If the
+                // writer has stopped, close this connection: a silent gap in the
+                // trace is worse.
+                let permit = trace
+                    .reserve()
+                    .await
+                    .map_err(|_| io::Error::other("the trace writer has stopped"))?;
+                let run = track(&mut tracker, *conn, header[0], &buf);
                 writer.write_all(&header).await?;
                 writer.write_all(&buf).await?;
-                track(&mut tracker, *conn, trace, header[0], &buf).await?;
+                if let Some(run) = run {
+                    permit.send(Event {
+                        ts_us: trace::now_us(),
+                        conn: *conn,
+                        run,
+                    });
+                }
                 continue;
             }
             eprintln!(
@@ -99,16 +116,9 @@ where
     }
 }
 
-/// Decode one app message, update the tracker, and send each statement run to
-/// the tracer. Notes stay on stderr (D-051).
-async fn track(
-    tracker: &mut Tracker,
-    conn: u64,
-    trace: &TraceSender,
-    kind: u8,
-    body: &[u8],
-) -> io::Result<()> {
-    let ts_us = trace::now_us();
+/// Decode one app message, update the tracker, and return the statement run
+/// it starts, if any. Notes stay on stderr (D-051).
+fn track(tracker: &mut Tracker, conn: u64, kind: u8, body: &[u8]) -> Option<Run> {
     let run = match decode::decode(kind, body) {
         Ok(message) => tracker.apply(message),
         Err(e) => {
@@ -118,18 +128,13 @@ async fn track(
         }
     };
     match run {
-        Some(Ok(run)) => {
-            // Waits when the channel is full, so no run is lost (D-047). If the writer
-            // has stopped, close this connection: a silent gap in the trace is worse.
-            let event = Event { ts_us, conn, run };
-            if trace.send(event).await.is_err() {
-                return Err(io::Error::other("the trace writer has stopped"));
-            }
+        Some(Ok(run)) => Some(run),
+        Some(Err(note)) => {
+            eprintln!("interleave: conn {conn}: {note}");
+            None
         }
-        Some(Err(note)) => eprintln!("interleave: conn {conn}: {note}"),
-        None => {}
+        None => None,
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -184,6 +189,63 @@ mod tests {
         let mut output = Vec::new();
         let result = forward_frames(&mut reader, &mut output, Direction::FromServer).await;
         (result, output)
+    }
+
+    #[tokio::test]
+    async fn full_trace_channel_holds_the_statement_before_it_is_forwarded() {
+        // D-061: the connection reserves the trace line's place first. With a full
+        // channel it waits *before* forwarding, so nothing reaches Postgres yet.
+        let (trace, mut events) = trace::channel();
+        let filler = Event {
+            ts_us: 0,
+            conn: 9,
+            run: Run::Query { sql: "x".into() },
+        };
+        while trace
+            .try_send(Event {
+                ts_us: 0,
+                conn: 9,
+                run: filler.run.clone(),
+            })
+            .is_ok()
+        {}
+        let query = frame(b'Q', b"SELECT 1\0");
+        let input = query.clone();
+        let (mut postgres, proxy_side) = tokio::io::duplex(1024);
+        let direction = Direction::FromApp { conn: 1, trace };
+        let task = tokio::spawn(async move {
+            let mut reader = BufReader::new(&input[..]);
+            let mut writer = proxy_side;
+            forward_frames(&mut reader, &mut writer, direction).await
+        });
+        let mut got = vec![0u8; query.len()];
+        let early = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            postgres.read_exact(&mut got),
+        )
+        .await;
+        assert!(
+            early.is_err(),
+            "the statement was forwarded before its line had room"
+        );
+        // Make room for one line: the statement goes out, and its line is queued.
+        assert_eq!(events.recv().await, Some(filler));
+        postgres
+            .read_exact(&mut got)
+            .await
+            .expect("statement forwarded");
+        assert_eq!(got, query);
+        task.await.expect("task").expect("forward ok");
+        let mut last = None;
+        while let Ok(event) = events.try_recv() {
+            last = Some(event.run);
+        }
+        assert_eq!(
+            last,
+            Some(Run::Query {
+                sql: "SELECT 1".into()
+            })
+        );
     }
 
     #[tokio::test]

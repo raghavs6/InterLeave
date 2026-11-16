@@ -53,4 +53,5 @@ Why this order:
 - Step 8: [the tracer writes trace.jsonl](phase1/step8-tracer.md)
 - Step 9: [tests with real drivers (tokio-postgres and psycopg)](phase1/step9-drivers.md)
 - Step 10: [failure paths](phase1/step10-failure-paths.md)
-- Steps 11 and 12: a new file each, added when the step is designed.
+- Step 11: [clean shutdown (Ctrl-C and SIGTERM)](phase1/step11-shutdown.md)
+- Step 12: the phase PR. Its description lists every step, its decisions and how it was verified.

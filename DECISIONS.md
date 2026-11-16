@@ -731,3 +731,47 @@ Rules (also in `AGENTS.md`, section 2):
   - Run the `interleave` binary as a child process and read its stderr: real, but slower, and every other test starts the proxy in its own process.
   - Return a count from `serve`: `serve` never returns, so the count would need shared state anyway.
 - **Learn:** If a test must check what a component says, give the component a channel to say it on. The human output becomes one listener among others.
+
+## D-060: On shutdown, close open connections at once
+
+- **Date:** 2026-11-16
+- **Status:** Accepted
+- **Decision:** On Ctrl-C or SIGTERM, `serve` stops accepting, aborts every connection task (they live in a Tokio `JoinSet`), and waits until each one has ended. It does not wait for apps to finish their sessions. An aborted connection is not reported as an error. Then the trace writer, which ends when its last sender is dropped, writes what is queued and flushes, and `main` prints the line count and exits with code 0.
+- **Why:** interLeave is a test tool; when you stop it, the test run is over. Apps keep pooled connections open for hours, so "wait for every connection" can wait forever and would need a second time limit and a second path. Postgres's default "fast" shutdown also closes sessions and rolls back open transactions, and apps already handle that. A closed socket in the middle of a transaction makes Postgres roll it back, so nothing half-done stays.
+- **Checked:** with `abort_all` removed on purpose, all three shutdown tests fail (serve does not return in 1 s; the binary does not stop in 5 s).
+- **Rejected:**
+  - Wait for connections to end, with a time limit: more code and a flag for a case where nobody needs the sessions to finish.
+  - Exit the process at once: loses trace lines that are still queued.
+- **Learn:** A shutdown has two halves: stop the producers, then let the consumer drain. If the consumer already ends when the last producer is gone, shutdown only has to make sure every producer is really gone.
+
+## D-061: Reserve the trace line's place before forwarding a statement
+
+- **Date:** 2026-11-16
+- **Status:** Accepted
+- **Decision:** For each message we trace, the connection first reserves a place in the trace channel (`Sender::reserve`, which waits when the channel is full), then decodes, then forwards the message, then sends the event with the permit (which never waits). Before, it forwarded first and then sent with a send that could wait.
+- **Why:** An abort (D-060) stops a task at its next `.await`. With the old order, an abort while the send waited for room would lose the line of a statement that Postgres did get. With the new order there is no `.await` between "forwarded" and "line queued". So: if the whole message went to Postgres, its line is in the trace. Backpressure (D-047) still works; a full channel makes the connection wait a moment earlier, before the forward.
+- **Checked:** unit test `full_trace_channel_holds_the_statement_before_it_is_forwarded` (with a full channel, nothing reaches Postgres; after one place frees, the statement goes out and its line is queued). With the old order put back on purpose, it fails.
+- **Rejected:**
+  - Keep the old order and accept the gap: small (only with 1024 events queued), but it breaks the promise that the trace is complete.
+- **Learn:** When a task can be cancelled at any `.await`, look at what is true between two awaits. Put the waiting first, and the steps that must happen together after it with no await between them.
+
+## D-062: Catch SIGINT and SIGTERM with Tokio's `signal` feature; shutdown is a future argument
+
+- **Date:** 2026-11-16
+- **Status:** Accepted
+- **Decision:** `main` installs SIGINT and SIGTERM handlers with `tokio::signal::unix::signal` before it binds, and passes a future that finishes on either signal to `serve(..., shutdown)`. On non-Unix systems it uses `tokio::signal::ctrl_c()`. This turns on Tokio's `signal` feature; no new crate.
+- **Why:** Ctrl-C sends SIGINT; `docker stop` and `kill` send SIGTERM (then SIGKILL after 10 s). `signal(...)` installs its handler when it is called, while `ctrl_c()` installs its handler only when first awaited, so a very early signal could be missed. A future argument lets tests pass a channel and run the same `serve` code.
+- **Rejected:**
+  - `tokio-util`'s `CancellationToken`: a good tool, but a new crate, and one future plus a `JoinSet` is enough.
+  - A second Ctrl-C to force exit: shutdown takes milliseconds, and SIGKILL still works.
+- **Learn:** Pass "when to stop" into a long-running function as a value. Then the program and the tests decide it in their own ways.
+
+## D-063: Signal tests run the real binary as a child process
+
+- **Date:** 2026-11-16
+- **Status:** Accepted
+- **Decision:** `sigterm_flushes_the_whole_trace` and `sigint_flushes_the_whole_trace` start `interleave proxy --listen 127.0.0.1:0` (from `CARGO_BIN_EXE_interleave`), read the address from its stderr, run 3 statements with psql, keep a tokio-postgres connection open, and send the signal with `kill`. They check exit code 0 within 5 s, the "wrote 3 trace lines" message, exactly 3 valid JSON lines in `trace.jsonl`, and that the open connection was closed. `serve`'s own shutdown is also tested in process with a oneshot channel.
+- **Why:** A signal goes to a whole process. Sending SIGTERM to the test process would stop the tests. A child process also tests `main`, which no other test does.
+- **Rejected:**
+  - Only the in-process test: it would not cover the signal handlers or the final flush in `main`.
+- **Learn:** Test process-level behaviour (signals, exit codes, files written at exit) at the process level.
