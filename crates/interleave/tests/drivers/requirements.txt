@@ -1,0 +1,3 @@
+# Python driver for the end-to-end tests (crates/interleave/tests/passthrough.rs).
+# Install: pip install -r crates/interleave/tests/drivers/requirements.txt
+psycopg[binary]==3.3.9
