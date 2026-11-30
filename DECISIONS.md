@@ -775,3 +775,15 @@ Rules (also in `AGENTS.md`, section 2):
 - **Rejected:**
   - Only the in-process test: it would not cover the signal handlers or the final flush in `main`.
 - **Learn:** Test process-level behaviour (signals, exit codes, files written at exit) at the process level.
+
+## D-064: Phase 2 builds vulnshop in 9 steps, with four bug pairs
+
+- **Date:** 2026-11-30
+- **Status:** Accepted
+- **Decision:** Phase 2 follows `docs/phase2-plan.md`: app skeleton, schema and reset, four bug pairs (coupon, stock, transfer, on-call), the ungated baseline, endpoint tests through the proxy, and the phase PR. The corpus has four planted bugs, each with a safe twin that uses a different fix: unique constraint, `FOR UPDATE`, atomic `UPDATE ... WHERE`, SERIALIZABLE. The branch is `phase-2-vulnshop`. Step 1 has no schema; the schema comes in step 2 with the template. Raghav signed off on 2026-11-30 ("build out this phase").
+- **Why:** Every later phase needs a target with a known answer. Record mode needs HTTP endpoints, the analyzer needs real traces, the gate needs a bug to force and a `FOR UPDATE` twin that must not hang, and the oracle needs invariants and a reset. The build plan's list had no safe twin for `/transfer` and no write-skew bug, but the test bench rule (AGENTS.md) asks for both. Four different fixes give the gate and oracle every kind of "safe": a lock wait, an error for the 2nd request, and no read at all.
+- **Rejected:**
+  - The build plan's list as it was: breaks the "each bug has a safe twin" rule.
+  - Skip the app and test the gate with two scripted tokio-postgres clients: more Rust practice, but it hides the connection pool, and phase 3 needs an HTTP app anyway.
+- **Learn:** Build the test target with known answers before the tool that must find them. Give each "safe" case a different reason to be safe.
+

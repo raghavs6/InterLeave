@@ -95,7 +95,7 @@ Build the thinnest path from end to end first. Then make each part smarter.
 
 0. **Learn async Rust** for a few days, for example a plain TCP echo proxy in Tokio.
 1. **Passthrough proxy.** `psql` and `pgbench -c 8` work through it. Every statement goes to `trace.jsonl`.
-2. **Example app (vulnshop).** FastAPI shop with racy `/redeem`, `/buy`, `/transfer` and safe `/redeem_safe`, `/buy_safe`.
+2. **Example app (vulnshop).** FastAPI shop with four planted bugs and a safe twin for each: `/redeem` (check-then-insert; twin: unique constraint), `/buy` (oversell; twin: `FOR UPDATE`), `/transfer` (lost update; twin: atomic `UPDATE ... WHERE`), `/oncall/leave` (write skew; twin: SERIALIZABLE). See D-064.
 3. **Capture and record.** `interleave record`: an HTTP proxy that lets one request through at a time while the app's own tests run. Group statements by request. Write the scenario file.
 4. **Simple analyzer.** "Any SELECT followed by a write on the same table."
 5. **Gate.** Hold after fingerprint F. Release on the second read, a lock wait, or a timeout.
