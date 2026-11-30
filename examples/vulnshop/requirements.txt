@@ -1,0 +1,5 @@
+# vulnshop's Python packages, pinned so every run uses the same versions (D-066).
+fastapi==0.165.0
+uvicorn==0.55.0
+psycopg[binary]==3.3.9
+psycopg-pool==3.3.3
