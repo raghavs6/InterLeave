@@ -787,3 +787,48 @@ Rules (also in `AGENTS.md`, section 2):
   - Skip the app and test the gate with two scripted tokio-postgres clients: more Rust practice, but it hides the connection pool, and phase 3 needs an HTTP app anyway.
 - **Learn:** Build the test target with known answers before the tool that must find them. Give each "safe" case a different reason to be safe.
 
+## D-065: vulnshop uses plain SQL with psycopg 3, no ORM
+
+- **Date:** 2026-11-30
+- **Status:** Accepted
+- **Decision:** vulnshop's endpoints write SQL by hand and run it with psycopg 3. Raghav signed off on 2026-11-30.
+- **Why:** The SQL in the trace is the SQL in the code, so a planted bug is easy to read in both. psycopg is the driver we already tested through the proxy (D-053), and it is the driver under FastAPI and Django apps.
+- **Rejected:**
+  - SQLAlchemy ORM: more like a real app, but it hides the SQL and adds a layer to debug. Real ORMs come with the real apps in phase 10.
+- **Learn:** In a test target, make the thing under test easy to see.
+
+## D-066: Plain `def` endpoints, one uvicorn worker, a pool of 4 connections, pinned packages
+
+- **Date:** 2026-11-30
+- **Status:** Accepted
+- **Decision:** Endpoints are plain `def` functions. One uvicorn process runs the app. A `psycopg_pool.ConnectionPool` holds exactly 4 connections and opens them at startup (10 s limit). `examples/vulnshop/requirements.txt` pins fastapi 0.165.0, uvicorn 0.55.0, psycopg[binary] 3.3.9 and psycopg-pool 3.3.3. Tested with Python 3.13.
+- **Why:** FastAPI runs a plain `def` in a thread pool, so two requests run at the same time, each on its own connection. A pool of 1 would make the 2nd request wait at the pool, and no race could happen. Opening at startup makes a wrong `DATABASE_URL` fail at once. Checked: two `/health` calls used connections 2 and 1; `pg_stat_activity` showed 4 connections while the app ran and 0 after Ctrl-C.
+- **Rejected:**
+  - `async def` with psycopg's async API: adds async Python and gains nothing for a test app.
+  - Several uvicorn workers: more processes and pools to reason about; one process with threads already runs requests at the same time.
+  - A new connection for each request: slower, and not what real apps do.
+- **Learn:** A race needs two things running at once. Check every queue in the path (here, the pool) for a size of 1 that would serialize them.
+
+## D-067: The app lives in `examples/vulnshop/` and reads `DATABASE_URL`
+
+- **Date:** 2026-11-30
+- **Status:** Accepted
+- **Decision:** vulnshop's files are in `examples/vulnshop/` in this repo. The app reads the database address from the `DATABASE_URL` environment variable and fails at startup if it is missing. `.gitignore` now ignores `__pycache__/`.
+- **Why:** The tests that use the app live next to the proxy they test, in one repo. `DATABASE_URL` is the usual convention for web apps, and `interleave init` will read it (D-011), so the example works like a real user's app.
+- **Rejected:**
+  - A separate repo: splits the tests from the code they test.
+  - A config file or a command-line flag: not how most apps get their database address.
+- **Learn:** Make the example app follow the same conventions as the users' apps, so the tool's setup is tested too.
+
+## D-068: App tests run uvicorn as a child process and speak HTTP by hand
+
+- **Date:** 2026-11-30
+- **Status:** Accepted
+- **Decision:** `crates/interleave/tests/vulnshop.rs` starts the proxy in-process, picks a free port (bind port 0, read it, close it), and starts `python -m uvicorn --app-dir examples/vulnshop app:app` with the Python in `INTERLEAVE_PYTHON` and `DATABASE_URL` pointed at the proxy. It waits up to 20 s for `GET /health` to answer 200, then checks the trace. HTTP requests are written by hand on a `TcpStream` (`Connection: close`, read to the end). If the app cannot start, the test fails with its stderr and the install command; it never skips.
+- **Why:** Same pattern as the psycopg test (D-053): Rust owns the proxy and the trace, and calls Python as a plain child process. The tests need only a status code and a small JSON body, so a hand-written request is about 20 lines and needs no new crate. `hyper` comes in phase 3, where we need a real HTTP proxy. Checked: with the app pointed straight at Postgres the test fails (empty trace); with a Python that lacks the packages it fails with the hint; it passed 5 runs in a row.
+- **Rejected:**
+  - `curl` as a child process: one more tool on PATH, and its errors are harder to read.
+  - Add `hyper` or `reqwest` now: a crate before we need it.
+  - Let uvicorn pick port 0 and parse its log line: depends on uvicorn's log text.
+  - A pytest suite: the Rust test already owns the proxy and reads the trace.
+- **Learn:** For a test client, the smallest protocol subset that the test needs is often a few lines. Add the full library when the product needs it.
