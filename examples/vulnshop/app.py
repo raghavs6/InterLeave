@@ -4,20 +4,28 @@ It is the test target for InterLeave. Use a test database only, never production
 
 Run it (DATABASE_URL points at the InterLeave proxy, not at Postgres):
 
-    DATABASE_URL=postgresql://postgres@127.0.0.1:6432/postgres \
+    DATABASE_URL=postgresql://postgres@127.0.0.1:6432/vulnshop \
         uvicorn app:app --port 8000
+
+Each racy endpoint reads, decides in Python, then writes. Two requests at the same
+time can both read the old value. Each safe twin fixes that in a different way
+(D-064). Every endpoint takes its inputs as query parameters and answers 200 on
+success or 409 when the request is refused (coupon used, out of stock, and so on).
 """
 
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from psycopg import errors
 from psycopg_pool import ConnectionPool
 
 # The pool holds 4 connections, so two requests can run at the same time.
 # With 1 connection, the second request waits at the pool and no race can happen (D-066).
 POOL_SIZE = 4
 
+# No connection check: between runs, race.py resets the data in place, so these
+# connections never die while the app runs (D-070).
 pool = ConnectionPool(os.environ["DATABASE_URL"], min_size=POOL_SIZE, max_size=POOL_SIZE, open=False)
 
 
@@ -31,9 +39,19 @@ async def lifespan(_app):
 
 app = FastAPI(lifespan=lifespan)
 
-
-# A plain `def` (not `async def`): FastAPI runs it in a thread pool,
+# Every endpoint is a plain `def` (not `async def`): FastAPI runs it in a thread pool,
 # so two requests run at the same time, each on its own connection (D-066).
+#
+# `with pool.connection() as conn:` borrows a connection. psycopg sends BEGIN before the
+# first statement. When the block ends it sends COMMIT, or ROLLBACK if an exception
+# (also HTTPException) leaves the block.
+
+
+def refuse(reason):
+    """Answer 409. Raised inside the `with` block, so the transaction rolls back."""
+    raise HTTPException(status_code=409, detail=reason)
+
+
 @app.get("/health")
 def health():
     with pool.connection() as conn:
