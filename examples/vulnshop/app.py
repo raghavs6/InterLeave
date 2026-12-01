@@ -57,3 +57,34 @@ def health():
     with pool.connection() as conn:
         (one,) = conn.execute("SELECT 1").fetchone()
     return {"ok": one == 1}
+
+
+# --- Coupon pair: check-then-insert --------------------------------------------------
+
+
+@app.post("/redeem")
+def redeem(code: str):
+    """RACY: read "is it used?", then insert. Two requests can both read "not used"."""
+    with pool.connection() as conn:
+        row = conn.execute("SELECT used FROM coupons WHERE code = %s", (code,)).fetchone()
+        if row is None or row[0]:
+            refuse("coupon unknown or already used")
+        conn.execute("INSERT INTO redemptions (code) VALUES (%s)", (code,))
+        conn.execute("UPDATE coupons SET used = true WHERE code = %s", (code,))
+    return {"ok": True}
+
+
+@app.post("/redeem_safe")
+def redeem_safe(code: str):
+    """SAFE: same steps, but redemptions_safe has UNIQUE (code). The second insert waits
+    for the first transaction, then fails with a unique violation."""
+    try:
+        with pool.connection() as conn:
+            row = conn.execute("SELECT used FROM coupons WHERE code = %s", (code,)).fetchone()
+            if row is None or row[0]:
+                refuse("coupon unknown or already used")
+            conn.execute("INSERT INTO redemptions_safe (code) VALUES (%s)", (code,))
+            conn.execute("UPDATE coupons SET used = true WHERE code = %s", (code,))
+    except errors.UniqueViolation:
+        refuse("coupon already used")
+    return {"ok": True}
