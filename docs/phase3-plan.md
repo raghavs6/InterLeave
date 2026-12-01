@@ -27,36 +27,40 @@ Each step has its own file in [`docs/phase3/`](phase3/): the design before the c
    [ ] = the two halves of `interleave record`, one program (D-076)
 ```
 
-## Decisions so far
+## How we work (D-081)
 
-| Proposal item | Status |
-|---|---|
-| P3-A: one program, shared request number | Agreed: D-076 |
-| P3-B: where each request's SQL lives | Open (needed by step 4) |
-| P3-C: SQL outside any request | Open (step 4) |
-| P3-D: HTTP crates (hyper, hyper-util, http-body-util) | Open (step 2) |
-| P3-E: YAML crate | Open (step 5) |
-| P3-F: scope cuts (HTTP/1.1, 1 MiB bodies, status only) | Open (step 2) |
-| P3-G: secret headers written as they are | Open (step 5) |
+Five steps. Before each step we talk through only that step's decisions: for each option, how it works, its pros and cons, and which is best. Then the step is built, checked and committed.
+
+## Decisions
+
+| Proposal item | Step | Status |
+|---|---|---|
+| P3-A: one program, shared request number | 3 | D-076 |
+| P3-D: HTTP crates | 2 | D-078: hyper, hyper-util, http-body-util |
+| P3-F: request bodies and scope | 2 | D-079: whole body, 1 MiB, 413; HTTP/1.1 only |
+| (found while building) the turn | 2 | D-080: tokio Mutex, held until the whole answer is read |
+| P3-B: where each request's SQL lives | 3 | Open |
+| P3-C: SQL outside any request | 3 | Open |
+| P3-E: YAML crate | 3 | Open |
+| P3-G: secret headers | 3 | Open |
 
 ## The steps
 
 ```text
-1. CLI skeleton: `interleave record`  -> verify: clap tests; the real binary's `record` runs the SQL proxy,
-                                                 traces 3 statements, and stops cleanly on SIGINT
-2. HTTP passthrough with hyper        -> verify: GET /health and POST /redeem through the record port give
-                                                 the same answers as direct
-3. One request at a time              -> verify: two requests at once to a slow test endpoint: the 2nd
-                                                 starts only after the 1st ends (time paused)
-4. Tag SQL with the request id        -> verify: record vulnshop's 10 requests; each request's lines equal
-                                                 the D-074 (kind, SQL) list
-5. Write scenario.yaml                -> verify: write, read back, equal; vulnshop gives 10 entries
-6. Failure paths                      -> verify: app down, client hangs up, body too big, SQL outside a
-                                                 request, Ctrl-C still writes the scenario
-7. Record vulnshop end to end         -> verify: driver script + checked-in example scenario + README
-8. Phase PR                           -> verify: fmt, clippy, all tests clean; PR lists every D-number
+1. `interleave record` skeleton        -> verify: clap tests; the real binary's `record` runs the SQL proxy,
+                                                  traces 3 statements, and stops cleanly on SIGINT      DONE
+2. HTTP proxy, one request at a time   -> verify: answers pass through unchanged (query, JSON body, chunked
+                                                  body, keep-alive); 413 over the limit; 502 with the app
+                                                  down; 5 requests at once reach the app 1 at a time;
+                                                  vulnshop answers the same through record mode         DONE
+3. Tag SQL + write scenario.yaml       -> verify: record vulnshop's 10 requests; each request's lines equal
+                                                  the D-074 list; scenario has 10 entries, read back equal
+4. Failure paths + vulnshop end to end -> verify: client hangs up, SQL outside a request, Ctrl-C still
+                                                  writes the scenario; driver script, example scenario, README
+5. Phase PR                            -> verify: fmt, clippy, all tests clean; PR lists every D-number
 ```
 
 ## Step files
 
 - Step 1: [`interleave record` skeleton](phase3/step1-skeleton.md)
+- Step 2: [HTTP proxy, one request at a time](phase3/step2-http-proxy.md)
