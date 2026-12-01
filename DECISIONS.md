@@ -914,3 +914,26 @@ Rules (also in `AGENTS.md`, section 2):
   - The concurrent test on the racy `/buy`: its result depends on timing (199 of 200), so the test would be flaky.
   - One shared database with tests run one at a time (`--test-threads=1`): slower, and easy to forget.
 - **Learn:** When tests share a real database, give each test its own copy instead of making them take turns.
+
+## D-075: Phase 3 builds record mode in 8 steps, one step at a time
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** Phase 3 follows `docs/phase3-plan.md`: `record` skeleton, HTTP passthrough, one request at a time, tag SQL with the request id, write `scenario.yaml`, failure paths, record vulnshop end to end, then the phase PR. The branch is `phase-3-record`. Raghav asked (2026-11-30) to go step by step: build one step, commit, stop. Open decisions (P3-B to P3-G in the proposal) are talked through one at a time before the step that needs them, with every option and its pros and cons listed first.
+- **Why:** Phase 4 needs to know which SQL came from which request, and phases 5 and 6 need a list of requests to replay. Record mode gives both (D-008). Unlike phase 2, this phase is core Rust (hyper, state shared between two proxies), so each step gets its own review.
+- **Rejected:**
+  - Skip record mode, write scenarios by hand (D-010), and build the gate first: the gate is the most interesting proxy work, but phase 4 needs the request tag anyway, and the scenario format must exist before phase 5 reads it.
+  - Build the whole phase, then review: too much new Rust to review at once.
+- **Learn:** Order phases by what the next phase needs as input, not by what is most fun to build.
+
+## D-077: One program runs both proxies; a shared atomic number names the current request
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** `interleave record` runs the HTTP proxy and the SQL proxy in one process. They share one `Arc<AtomicU64>`, where 0 means "no request". For each request, the HTTP side waits its turn, sets the number to the request's id, forwards the request, waits for the whole answer, and sets the number back to 0. The SQL side reads the number when it forwards each statement and writes it on the trace line. Raghav chose this on 2026-11-30 (proposal P3-A, option 1). It is built in steps 3 and 4.
+- **Why:** The app can send request 7's SQL only after it receives request 7, and it normally commits before it answers. So every statement between "set 7" and "set 0" belongs to request 7. The tag is exact, needs no app change, and needs no new crate. An atomic is a number the CPU reads and writes in one step, so two threads can share it without a lock; `Arc` gives both halves a handle to the same number.
+- **Rejected:**
+  - Two programs, matched later by timestamps: a statement at the edge between two requests can get the wrong request, and it needs an extra join step.
+  - The app sends the request id to Postgres (for example `SET application_name = 'req-7'`): even late SQL gets the right tag, but it changes app code, which the project forbids (D-003).
+- **Known weak spot:** SQL that the app sends after it answers (for example a pool's `ROLLBACK`) sees 0. How to handle it is proposal P3-C, still open.
+- **Learn:** If you control the order of events, a single shared "now serving" number can replace a whole matching algorithm.
