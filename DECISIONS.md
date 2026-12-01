@@ -918,7 +918,7 @@ Rules (also in `AGENTS.md`, section 2):
 ## D-075: Phase 3 builds record mode in 8 steps, one step at a time
 
 - **Date:** 2026-12-01
-- **Status:** Accepted
+- **Status:** Superseded by D-081
 - **Decision:** Phase 3 follows `docs/phase3-plan.md`: `record` skeleton, HTTP passthrough, one request at a time, tag SQL with the request id, write `scenario.yaml`, failure paths, record vulnshop end to end, then the phase PR. The branch is `phase-3-record`. Raghav asked (2026-11-30) to go step by step: build one step, commit, stop. Open decisions (P3-B to P3-G in the proposal) are talked through one at a time before the step that needs them, with every option and its pros and cons listed first.
 - **Why:** Phase 4 needs to know which SQL came from which request, and phases 5 and 6 need a list of requests to replay. Record mode gives both (D-008). Unlike phase 2, this phase is core Rust (hyper, state shared between two proxies), so each step gets its own review.
 - **Rejected:**
@@ -949,3 +949,49 @@ Rules (also in `AGENTS.md`, section 2):
   - New names for the SQL side in record mode (for example `--db-listen`): clearer next to `--http-listen`, but then the same flag has two names in two commands.
   - Add the HTTP flags in this step too: unused code for a step.
 - **Learn:** When two commands share options, share the struct, not a copy of it.
+
+## D-078: Record mode speaks HTTP with hyper 1.x, hyper-util and http-body-util
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** The HTTP half of `interleave record` uses `hyper` 1.13 (features `http1`, `server`, `client`), `hyper-util` 0.1 (`tokio`, `http1`, `client-legacy`) and `http-body-util` 0.1. Raghav chose this on 2026-11-30 (proposal P3-D, option 1).
+- **Why:** hyper is the standard low-level HTTP library for Rust, and D-006 already picked it. Version 1 moved the Tokio glue (`TokioIo`, the executor, the pooled client) to `hyper-util` and the body helpers (`collect`, `Full`, `Limited`) to `http-body-util`, so we need all three. hyper handles keep-alive and chunked bodies, which a proxy must get right. The pooled client keeps connections to the app open between requests. Latency was asked about: measured on localhost with a release build and a tiny Python app, 1,000 keep-alive GETs, 5 repeats: direct p50 104 to 120 us, through record mode p50 164 to 194 us, so about 70 us added at p50. p99 varied too much between repeats to state a number. Record mode runs once to build a scenario, so this is fine.
+- **Rejected:**
+  - Hand-written HTTP, like the phase 2 tests (D-068): no new crates, but keep-alive and chunked bodies are easy to get wrong, and a naive version opens a new connection per request.
+  - `axum` for the server and `reqwest` for the client: shorter code, but two large frameworks, both on top of hyper, that hide the details we want to see.
+- **Learn:** Pick the lowest layer that already handles the protocol's hard parts. Above that, you pay for convenience in hidden behavior.
+
+## D-079: Read the whole request body, up to `--max-body` (1 MiB); larger gets 413
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** The HTTP proxy reads each request body completely before it forwards the request, through `http_body_util::Limited`. Over the limit (flag `--max-body`, default 1,048,576 bytes), it answers `413 Payload Too Large` and the request never reaches the app. Scope for v1: HTTP/1.1 only, no HTTPS, no HTTP/2, no WebSockets (the `Upgrade` header is dropped). From the answer, later steps save only the status code. Raghav chose this on 2026-11-30 (proposal P3-F, option 1).
+- **Why:** Step 3 must save the body so phase 6 can replay the request. Reading it whole gives a complete copy every time, with capped memory. API bodies are small (vulnshop's are empty; its inputs are in the path), so the wait costs microseconds. A clear 413 is better than a request that is recorded but cannot be replayed.
+- **Rejected:**
+  - Stream the body through and copy it on the way: no delay and big uploads work, but it needs a custom body wrapper, and a request can end up recorded but not replayable.
+  - Save no bodies: simplest, but a JSON API's requests could not be replayed.
+- **Learn:** When you must keep a copy of the data, the simple "read it all, with a limit" design is often enough. Make the limit a flag and the failure loud.
+
+## D-080: One request at a time: a tokio Mutex held from forward to the end of the answer
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** Each request first reads its body, then takes a `tokio::sync::Mutex<()>` (the "turn"), forwards the request, reads the app's whole answer, and only then gives back the turn and sends the answer to the driver. The lock guard is a local variable, so it is given back also when the task is cancelled (the driver hung up). The proxy answers 502 when the app cannot be reached or its answer breaks off. It removes hop-by-hop headers (`Connection` and the headers it names, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`; RFC 9110 section 7.6.1) and `Content-Length`, because the body is now one piece and hyper writes a new length. One SIGINT or SIGTERM stops both halves: `main` sends on a `tokio::sync::watch` channel, and the HTTP half waits on it.
+- **Why:** D-076 needs every statement of request 7 to arrive while request 7 holds the turn. Reading the whole answer before giving back the turn means the app has finished its work for the request. Taking the turn after the body is read means a slow uploader does not block other requests. tokio's Mutex, not the standard library's, because the guard is held across `.await`; a std guard there would block a runtime thread and makes the future not `Send`. A watch channel lets one sender wake any number of waiters. Checked: with the lock removed, the test app saw 5 requests at once instead of 1.
+- **Rejected:**
+  - Stream the answer back and give back the turn when the stream ends: answers reach the driver sooner, but it needs a body wrapper that holds the guard. Recorded answers are small; revisit if a real app streams large answers.
+  - Take the turn before reading the body: simpler order, but a slow client would block everyone.
+  - A `Semaphore` with 1 permit: works the same; a Mutex says "one at a time" more plainly.
+- **Learn:** Tie a shared resource's release to a value's lifetime (a guard), not to a line of code. Then every exit path, including cancellation, releases it.
+
+## D-081: Phase 3 goes in 5 larger steps; each step's decisions are talked through just before it
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Supersedes:** D-075 (the step list and the way of working; its reasons for doing record mode next still hold).
+- **Decision:** Steps: (1) `record` skeleton, done; (2) HTTP proxy, one request at a time; (3) tag SQL with the request id and write `scenario.yaml`; (4) failure paths and recording vulnshop end to end; (5) phase PR. Before each step we talk through only that step's decisions. For each option: how it works, then pros and cons, then which is best. Then the step is built and committed. Raghav set this on 2026-11-30.
+- **Why:** Talking through P3-A and then building only a skeleton split the design from the code that used it. Bigger steps keep a decision and its code together and move faster, and a short discussion per decision is easier to follow than one long proposal.
+- **Rejected:**
+  - D-075's 8 small steps with all decisions up front: slow, and decisions were made far from their code.
+- **Learn:** Match the review unit to the decision unit: decide, build, check, then decide the next thing.
+
