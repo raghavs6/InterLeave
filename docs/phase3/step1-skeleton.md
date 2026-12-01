@@ -8,7 +8,7 @@ Part of the phase 3 plan: [`../phase3-plan.md`](../phase3-plan.md). Decisions: D
 
 ## Design decisions
 
-- **`record` takes the proxy's flags, with the same names and defaults (D-076).** In Rust, `RecordArgs` holds a `ProxyArgs` field marked `#[command(flatten)]`. *Flatten* tells clap: "put that struct's flags directly on this command". So `interleave record --listen ... --upstream ... --trace ...` works like `interleave proxy`, and both commands share one definition. The HTTP flags (`--http-listen`, `--app`) come in step 2, where they are used.
+- **`record` takes the proxy's flags, with the same names and defaults (D-077).** In Rust, `RecordArgs` holds a `ProxyArgs` field marked `#[command(flatten)]`. *Flatten* tells clap: "put that struct's flags directly on this command". So `interleave record --listen ... --upstream ... --trace ...` works like `interleave proxy`, and both commands share one definition. The HTTP flags (`--http-listen`, `--app`) come in step 2, where they are used.
 - **`main.rs` moves the proxy code into `run_proxy(args)`.** Both commands call it. The code inside is unchanged; it only moved into a function.
 
 ```text

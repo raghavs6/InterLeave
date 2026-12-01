@@ -926,7 +926,7 @@ Rules (also in `AGENTS.md`, section 2):
   - Build the whole phase, then review: too much new Rust to review at once.
 - **Learn:** Order phases by what the next phase needs as input, not by what is most fun to build.
 
-## D-077: One program runs both proxies; a shared atomic number names the current request
+## D-076: One program runs both proxies; a shared atomic number names the current request
 
 - **Date:** 2026-12-01
 - **Status:** Accepted
@@ -938,7 +938,7 @@ Rules (also in `AGENTS.md`, section 2):
 - **Known weak spot:** SQL that the app sends after it answers (for example a pool's `ROLLBACK`) sees 0. How to handle it is proposal P3-C, still open.
 - **Learn:** If you control the order of events, a single shared "now serving" number can replace a whole matching algorithm.
 
-## D-076: `interleave record` reuses the proxy's flags with clap's flatten
+## D-077: `interleave record` reuses the proxy's flags with clap's flatten
 
 - **Date:** 2026-12-01
 - **Status:** Accepted
