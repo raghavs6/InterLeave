@@ -154,7 +154,7 @@ async fn sigint_flushes_the_whole_trace() {
 }
 
 /// Phase 3 step 1: `record` runs the same SQL proxy, with the same flags,
-/// trace and clean shutdown (D-076).
+/// trace and clean shutdown (D-077).
 #[cfg(unix)]
 #[tokio::test]
 async fn record_runs_the_sql_proxy() {

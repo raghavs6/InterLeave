@@ -24,14 +24,14 @@ Each step has its own file in [`docs/phase3/`](phase3/): the design before the c
                           └── writes "now serving 7" ──> shared ──┘   v
                           v                              number    trace.jsonl ("request": 7)
                     scenario.yaml
-   [ ] = the two halves of `interleave record`, one program (D-077)
+   [ ] = the two halves of `interleave record`, one program (D-076)
 ```
 
 ## Decisions so far
 
 | Proposal item | Status |
 |---|---|
-| P3-A: one program, shared request number | Agreed: D-077 |
+| P3-A: one program, shared request number | Agreed: D-076 |
 | P3-B: where each request's SQL lives | Open (needed by step 4) |
 | P3-C: SQL outside any request | Open (step 4) |
 | P3-D: HTTP crates (hyper, hyper-util, http-body-util) | Open (step 2) |

@@ -6,7 +6,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Command::Proxy(args) => run_proxy(args).await,
-        // Step 1 of phase 3: record mode runs only the SQL side for now (D-076).
+        // Step 1 of phase 3: record mode runs only the SQL side for now (D-077).
         Command::Record(args) => run_proxy(args.sql).await,
     }
 }

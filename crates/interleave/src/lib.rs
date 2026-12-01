@@ -45,7 +45,7 @@ pub enum Command {
 }
 
 /// Flags for `interleave record`. The SQL side takes the same flags as
-/// `interleave proxy`, with the same names and defaults (D-076).
+/// `interleave proxy`, with the same names and defaults (D-077).
 #[derive(Debug, Args)]
 pub struct RecordArgs {
     #[command(flatten)]
