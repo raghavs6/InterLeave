@@ -465,3 +465,51 @@ async fn two_requests_at_once_go_through_the_proxy() {
         Vec::<String>::new()
     );
 }
+
+/// Phase 3 step 2: vulnshop answers the same through record mode's HTTP proxy,
+/// and its SQL still goes through the SQL proxy (D-078).
+#[tokio::test]
+async fn vulnshop_answers_through_the_record_http_proxy() {
+    fresh_db("vulnshop_test_record").await;
+    let (proxy, runs, errors) = start_proxy().await;
+    let port = free_port();
+    let _app = wait_until_ready(start_app(proxy, port, Some("vulnshop_test_record")), port).await;
+    let listener = interleave::bind("127.0.0.1:0".parse().expect("valid literal address"))
+        .await
+        .expect("bind to a free port");
+    let record_port = listener.local_addr().expect("bound").port();
+    let app: SocketAddr = ([127, 0, 0, 1], port).into();
+    tokio::spawn(interleave::serve_http(
+        listener,
+        app,
+        1024 * 1024,
+        std::future::pending(),
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    runs.lock().expect("never poisoned").clear();
+
+    let (status, body) = http(record_port, "GET", "/health").await.expect("answer");
+    assert_eq!((status, body.as_str()), (200, r#"{"ok":true}"#));
+    // The planted coupon bug's endpoint: the 1st redeem works, the 2nd is refused.
+    let (status, _) = http(record_port, "POST", "/redeem?code=SAVE10")
+        .await
+        .expect("answer");
+    assert_eq!(status, 200);
+    let (status, _) = http(record_port, "POST", "/redeem?code=SAVE10")
+        .await
+        .expect("answer");
+    assert_eq!(status, 409);
+
+    // 3 for /health, 5 for the 1st redeem, 3 for the refused one (see the lists above).
+    for _ in 0..500 {
+        if runs.lock().expect("never poisoned").len() >= 11 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(runs.lock().expect("never poisoned").len(), 11);
+    assert_eq!(
+        *errors.lock().expect("never poisoned"),
+        Vec::<String>::new()
+    );
+}

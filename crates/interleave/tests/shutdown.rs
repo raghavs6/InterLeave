@@ -76,6 +76,12 @@ async fn signal_flushes_the_whole_trace(subcommand: &str, signal: &str) {
         .arg(upstream().to_string())
         .arg("--trace")
         .arg(&trace)
+        // Record mode's HTTP half also needs a free port (D-078).
+        .args(if subcommand == "record" {
+            &["--http-listen", "127.0.0.1:0"][..]
+        } else {
+            &[]
+        })
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -153,8 +159,8 @@ async fn sigint_flushes_the_whole_trace() {
     signal_flushes_the_whole_trace("proxy", "INT").await;
 }
 
-/// Phase 3 step 1: `record` runs the same SQL proxy, with the same flags,
-/// trace and clean shutdown (D-077).
+/// Phase 3: `record` runs the same SQL proxy, with the same flags, trace and
+/// clean shutdown (D-077); one signal also stops its HTTP half (D-080).
 #[cfg(unix)]
 #[tokio::test]
 async fn record_runs_the_sql_proxy() {
