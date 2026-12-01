@@ -44,7 +44,7 @@ Each step has its own file in [`docs/phase2/`](phase2/): the design before the c
 ```text
 1. App skeleton through the proxy -> verify: GET /health works with the app on the proxy; a cargo test
                                              sees BEGIN, SELECT 1, COMMIT on one connection in the trace
-2. Schema and fast reset          -> verify: reset from vulnshop_template in under 1 s, also while the app runs
+2. Schema and fast reset          -> verify: fresh copy from vulnshop_template in under 1 s; data reset while the app runs
 3. Coupon pair                    -> verify: two psql sessions stepped by hand redeem SAVE10 2 times; twin: 409
 4. Stock pair (FOR UPDATE)        -> verify: hand-stepped psql oversells; with the twin, pg_blocking_pids shows the wait
 5. Transfer pair                  -> verify: hand-stepped psql loses one update; the atomic UPDATE does not
@@ -57,3 +57,4 @@ Each step has its own file in [`docs/phase2/`](phase2/): the design before the c
 ## Step files
 
 - Step 1: [app skeleton through the proxy](phase2/step1-skeleton.md)
+- Step 2: [schema and fast reset](phase2/step2-reset.md)

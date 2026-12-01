@@ -832,3 +832,26 @@ Rules (also in `AGENTS.md`, section 2):
   - Let uvicorn pick port 0 and parse its log line: depends on uvicorn's log text.
   - A pytest suite: the Rust test already owns the proxy and reads the trace.
 - **Learn:** For a test client, the smallest protocol subset that the test needs is often a few lines. Add the full library when the product needs it.
+
+## D-069: vulnshop's schema, seed and `reset.py`; resets bypass the proxy
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** `examples/vulnshop/schema.sql` holds the tables and `seed.sql` the starting rows. Each bug pair has its own rows (for example coupon `SAVE10` for `/redeem`, `SAFE10` for `/redeem_safe`). `reset.py --template` builds `<db>_template` from both files; `fresh(db)` drops `<db>` and copies it from the template (D-012). The database name is an argument (`--db`, default `vulnshop`), so tests can use their own databases. Resets connect to Postgres directly, using `ADMIN_DATABASE_URL` (default: libpq env vars with `dbname=postgres`).
+- **Why:** Own rows per pair means a racy run and a safe run never change each other's data. A database name argument lets several tests run at the same time. Going around the proxy keeps reset SQL out of the trace, so the trace holds only the app's statements.
+- **Rejected:**
+  - One shared set of rows for both twins: a run of one twin would change the start state of the other.
+  - Reset through the proxy: the trace would mix setup SQL with app SQL.
+- **Learn:** Keep test setup out of the thing you measure.
+
+## D-070: Between runs, reset the data in place; the template copy is only for a fresh start
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** While the app runs, `reset_data()` empties every table with `TRUNCATE ... RESTART IDENTITY` and loads `seed.sql` again, in one transaction (about 10 ms). The template copy (`fresh`) runs only before the app starts. The app's pool has no connection check.
+- **Why:** Checked: `DROP DATABASE ... WITH (FORCE)` closes the app's pooled connections. Without a pool check, the next 3 requests answered 500. With psycopg_pool's check, the first request after a reset took 7.1 s, because the pool backs off 1 s, 2 s, 4 s on dead connections. Neither works for 200 runs in a row. Truncating in place keeps the connections alive.
+- **Rejected:**
+  - Template copy between runs with a pool check: 7 s per run.
+  - Restart the app for every run: about 2 s per run, and more moving parts.
+- **Open for phase 6:** D-012 assumed the template copy between runs. Under a real app with a pool it breaks or slows the app. Phase 6 must choose: reset in place, restart the app, or let the proxy reconnect upstream after a reset. This entry does not change D-012; phase 6 will.
+- **Learn:** A reset that is fast for the database can be slow for the app. Measure the whole system, not one part.
