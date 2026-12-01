@@ -902,3 +902,15 @@ Rules (also in `AGENTS.md`, section 2):
   - `aiohttp` or `requests`: new packages for two POSTs.
 - **Open:** `PROJECT.md`'s success target says "versus some of 200 ungated runs". That stays true, but phase 9 should report the gated result next to ungated results at named spreads.
 - **Learn:** A race rate is a property of the timing you chose, not of the code alone. Always report the timing with the rate.
+
+## D-074: Endpoint tests compare exact (kind, SQL) lists and run each test on its own database
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** `every_endpoint_has_its_sql_in_the_trace` sends 10 requests one at a time and compares each request's trace with the exact expected list of (kind, SQL); for racy endpoints it also checks "SELECT from T, then UPDATE or INSERT on T". `two_requests_at_once_go_through_the_proxy` sends two `/buy_safe` requests at once and checks 200 + 409, no hang, and two different connections. Each test builds its own database with `reset.py --template --db <name>` (`vulnshop_test_trace`, `vulnshop_test_pair`), because tests in one file run at the same time. `start_app` takes the database name as an option, so the step 1 health test is unchanged.
+- **Why:** An exact list catches a lost, extra or changed statement, like D-054. The pattern check states, in code, the input phase 4's analyzer needs. The concurrent `FOR UPDATE` test is the first test where Postgres makes one proxied connection wait for another; the gate will depend on that path. Own databases stop one test's reset from changing another test's data. Checked: with `FOR UPDATE` removed from the app, both tests failed.
+- **Rejected:**
+  - Only the pattern check: would miss a lost `COMMIT` or a changed statement.
+  - The concurrent test on the racy `/buy`: its result depends on timing (199 of 200), so the test would be flaky.
+  - One shared database with tests run one at a time (`--test-threads=1`): slower, and easy to forget.
+- **Learn:** When tests share a real database, give each test its own copy instead of making them take turns.

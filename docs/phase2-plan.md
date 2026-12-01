@@ -63,3 +63,4 @@ Each step has its own file in [`docs/phase2/`](phase2/): the design before the c
 - Step 5: [transfer pair](phase2/step5-transfer.md)
 - Step 6: [on-call pair](phase2/step6-oncall.md)
 - Step 7: [ungated baseline](phase2/step7-baseline.md)
+- Step 8: [every endpoint through the proxy](phase2/step8-endpoints.md)
