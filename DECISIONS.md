@@ -937,3 +937,15 @@ Rules (also in `AGENTS.md`, section 2):
   - The app sends the request id to Postgres (for example `SET application_name = 'req-7'`): even late SQL gets the right tag, but it changes app code, which the project forbids (D-003).
 - **Known weak spot:** SQL that the app sends after it answers (for example a pool's `ROLLBACK`) sees 0. How to handle it is proposal P3-C, still open.
 - **Learn:** If you control the order of events, a single shared "now serving" number can replace a whole matching algorithm.
+
+## D-076: `interleave record` reuses the proxy's flags with clap's flatten
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** `Command::Record(RecordArgs)`, where `RecordArgs` holds `#[command(flatten)] sql: ProxyArgs`. So `record` has `--listen`, `--upstream`, `--trace` and `--startup-timeout` with the same defaults as `proxy`. `main.rs` moves the proxy body into `run_proxy(args)`, and in step 1 `record` calls only that. HTTP flags are added in step 2, where they are first used.
+- **Why:** One definition for the SQL flags, so the two commands cannot drift apart. A user who knows `proxy` already knows half of `record`. Adding the HTTP flags now would be flags that do nothing.
+- **Rejected:**
+  - Copy the four flags into `RecordArgs`: two definitions to keep in step.
+  - New names for the SQL side in record mode (for example `--db-listen`): clearer next to `--http-listen`, but then the same flag has two names in two commands.
+  - Add the HTTP flags in this step too: unused code for a step.
+- **Learn:** When two commands share options, share the struct, not a copy of it.

@@ -65,13 +65,14 @@ async fn psql(addr: SocketAddr, args: &[&str]) {
     );
 }
 
-/// Start the real `interleave` binary on a free port, run 3 statements through
-/// it, keep one more connection open, send `signal`, and check the result.
+/// Start the real `interleave` binary (`subcommand` is `proxy` or `record`) on a
+/// free port, run 3 statements through it, keep one more connection open, send
+/// `signal`, and check the result.
 #[cfg(unix)]
-async fn signal_flushes_the_whole_trace(signal: &str) {
-    let trace = temp_trace(signal);
+async fn signal_flushes_the_whole_trace(subcommand: &str, signal: &str) {
+    let trace = temp_trace(&format!("{subcommand}-{signal}"));
     let mut proxy = Command::new(env!("CARGO_BIN_EXE_interleave"))
-        .args(["proxy", "--listen", "127.0.0.1:0", "--upstream"])
+        .args([subcommand, "--listen", "127.0.0.1:0", "--upstream"])
         .arg(upstream().to_string())
         .arg("--trace")
         .arg(&trace)
@@ -143,13 +144,21 @@ async fn signal_flushes_the_whole_trace(signal: &str) {
 #[cfg(unix)]
 #[tokio::test]
 async fn sigterm_flushes_the_whole_trace() {
-    signal_flushes_the_whole_trace("TERM").await;
+    signal_flushes_the_whole_trace("proxy", "TERM").await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn sigint_flushes_the_whole_trace() {
-    signal_flushes_the_whole_trace("INT").await;
+    signal_flushes_the_whole_trace("proxy", "INT").await;
+}
+
+/// Phase 3 step 1: `record` runs the same SQL proxy, with the same flags,
+/// trace and clean shutdown (D-076).
+#[cfg(unix)]
+#[tokio::test]
+async fn record_runs_the_sql_proxy() {
+    signal_flushes_the_whole_trace("record", "INT").await;
 }
 
 #[tokio::test]
