@@ -1,37 +1,42 @@
 use clap::Parser;
-use interleave::{Cli, Command};
+use interleave::{Cli, Command, ProxyArgs};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Proxy(args) => {
-            // Set up the signal handlers first, so a signal that comes during
-            // startup is not missed (D-062).
-            let shutdown = shutdown_signal()?;
-            let listener = interleave::bind(args.listen).await?;
-            let (trace, events) = interleave::trace_channel();
-            let writer = interleave::spawn_writer(&args.trace, events)?;
-            eprintln!("interleave: trace file {}", args.trace.display());
-            // Connection errors are for people: print each one to stderr (D-059).
-            let (errors, mut failed) = interleave::error_channel();
-            tokio::spawn(async move {
-                while let Some(e) = failed.recv().await {
-                    eprintln!("interleave: conn {} from {}: {}", e.conn, e.peer, e.error);
-                }
-            });
-            let startup = args.startup_timeout;
-            interleave::serve(listener, args.upstream, startup, trace, errors, shutdown).await?;
-            // `serve` has ended every connection and dropped its trace senders, and
-            // it took the last one. So the writer now writes what is queued,
-            // flushes, and ends (D-060).
-            let lines = writer.await??;
-            eprintln!(
-                "interleave: stopped; wrote {lines} trace lines to {}",
-                args.trace.display()
-            );
-        }
+        Command::Proxy(args) => run_proxy(args).await,
+        // Step 1 of phase 3: record mode runs only the SQL side for now (D-076).
+        Command::Record(args) => run_proxy(args.sql).await,
     }
+}
+
+/// Run the SQL proxy until SIGINT or SIGTERM, then flush the trace.
+async fn run_proxy(args: ProxyArgs) -> Result<(), Box<dyn std::error::Error>> {
+    // Set up the signal handlers first, so a signal that comes during
+    // startup is not missed (D-062).
+    let shutdown = shutdown_signal()?;
+    let listener = interleave::bind(args.listen).await?;
+    let (trace, events) = interleave::trace_channel();
+    let writer = interleave::spawn_writer(&args.trace, events)?;
+    eprintln!("interleave: trace file {}", args.trace.display());
+    // Connection errors are for people: print each one to stderr (D-059).
+    let (errors, mut failed) = interleave::error_channel();
+    tokio::spawn(async move {
+        while let Some(e) = failed.recv().await {
+            eprintln!("interleave: conn {} from {}: {}", e.conn, e.peer, e.error);
+        }
+    });
+    let startup = args.startup_timeout;
+    interleave::serve(listener, args.upstream, startup, trace, errors, shutdown).await?;
+    // `serve` has ended every connection and dropped its trace senders, and
+    // it took the last one. So the writer now writes what is queued,
+    // flushes, and ends (D-060).
+    let lines = writer.await??;
+    eprintln!(
+        "interleave: stopped; wrote {lines} trace lines to {}",
+        args.trace.display()
+    );
     Ok(())
 }
 

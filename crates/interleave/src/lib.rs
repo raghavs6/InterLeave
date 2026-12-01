@@ -39,6 +39,17 @@ pub struct Cli {
 pub enum Command {
     /// Run a passthrough proxy between the app and Postgres.
     Proxy(ProxyArgs),
+    /// Record mode: run the SQL proxy, and (from phase 3 step 2) an HTTP proxy
+    /// in front of the app, so each statement is tagged with its request.
+    Record(RecordArgs),
+}
+
+/// Flags for `interleave record`. The SQL side takes the same flags as
+/// `interleave proxy`, with the same names and defaults (D-076).
+#[derive(Debug, Args)]
+pub struct RecordArgs {
+    #[command(flatten)]
+    pub sql: ProxyArgs,
 }
 
 #[derive(Debug, Args)]
@@ -249,7 +260,9 @@ mod tests {
     #[test]
     fn proxy_uses_defaults() {
         let cli = parse(&["interleave", "proxy"]).expect("no flags is valid");
-        let Command::Proxy(args) = cli.command;
+        let Command::Proxy(args) = cli.command else {
+            panic!("expected the proxy command");
+        };
         assert_eq!(args.listen, "127.0.0.1:6432".parse().unwrap());
         assert_eq!(args.upstream, "127.0.0.1:5432".parse().unwrap());
         assert_eq!(args.trace, PathBuf::from("trace.jsonl"));
@@ -260,7 +273,9 @@ mod tests {
     fn startup_timeout_accepts_fractions_and_rejects_nonsense() {
         let cli =
             parse(&["interleave", "proxy", "--startup-timeout", "0.3"]).expect("0.3 is valid");
-        let Command::Proxy(args) = cli.command;
+        let Command::Proxy(args) = cli.command else {
+            panic!("expected the proxy command");
+        };
         assert_eq!(args.startup_timeout, Duration::from_millis(300));
         for bad in ["0", "-1", "soon", "inf", "NaN"] {
             assert!(
@@ -281,9 +296,47 @@ mod tests {
             "10.0.0.5:5433",
         ])
         .expect("both flags are valid addresses");
-        let Command::Proxy(args) = cli.command;
+        let Command::Proxy(args) = cli.command else {
+            panic!("expected the proxy command");
+        };
         assert_eq!(args.listen, "0.0.0.0:7000".parse().unwrap());
         assert_eq!(args.upstream, "10.0.0.5:5433".parse().unwrap());
+    }
+
+    #[test]
+    fn record_uses_the_proxy_defaults() {
+        let cli = parse(&["interleave", "record"]).expect("no flags is valid");
+        let Command::Record(args) = cli.command else {
+            panic!("expected the record command");
+        };
+        assert_eq!(args.sql.listen, "127.0.0.1:6432".parse().unwrap());
+        assert_eq!(args.sql.upstream, "127.0.0.1:5432".parse().unwrap());
+        assert_eq!(args.sql.trace, PathBuf::from("trace.jsonl"));
+        assert_eq!(args.sql.startup_timeout, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn record_reads_the_proxy_flags() {
+        let cli = parse(&[
+            "interleave",
+            "record",
+            "--listen",
+            "0.0.0.0:7000",
+            "--upstream",
+            "10.0.0.5:5433",
+            "--trace",
+            "rec.jsonl",
+            "--startup-timeout",
+            "5",
+        ])
+        .expect("all flags are valid");
+        let Command::Record(args) = cli.command else {
+            panic!("expected the record command");
+        };
+        assert_eq!(args.sql.listen, "0.0.0.0:7000".parse().unwrap());
+        assert_eq!(args.sql.upstream, "10.0.0.5:5433".parse().unwrap());
+        assert_eq!(args.sql.trace, PathBuf::from("rec.jsonl"));
+        assert_eq!(args.sql.startup_timeout, Duration::from_secs(5));
     }
 
     #[test]
