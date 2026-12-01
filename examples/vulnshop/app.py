@@ -115,3 +115,34 @@ def buy_safe(product: int):
         conn.execute("UPDATE products SET stock = %s WHERE id = %s", (row[0] - 1, product))
         conn.execute("INSERT INTO orders (product_id) VALUES (%s)", (product,))
     return {"ok": True}
+
+
+# --- Transfer pair: lost update ---------------------------------------------------------
+
+
+@app.post("/transfer")
+def transfer(src: int, dst: int, amount: int):
+    """RACY: read the balance, then write balance - amount computed in Python.
+    Two transfers can both read 100; both write 40, and the money is paid out twice."""
+    with pool.connection() as conn:
+        row = conn.execute("SELECT balance FROM accounts WHERE id = %s", (src,)).fetchone()
+        if row is None or row[0] < amount:
+            refuse("not enough money")
+        conn.execute("UPDATE accounts SET balance = %s WHERE id = %s", (row[0] - amount, src))
+        conn.execute("UPDATE accounts SET balance = balance + %s WHERE id = %s", (amount, dst))
+    return {"ok": True}
+
+
+@app.post("/transfer_safe")
+def transfer_safe(src: int, dst: int, amount: int):
+    """SAFE: no read first. One UPDATE checks and writes. Postgres re-checks the WHERE
+    after it waits for the other transaction's row lock."""
+    with pool.connection() as conn:
+        cur = conn.execute(
+            "UPDATE accounts SET balance = balance - %s WHERE id = %s AND balance >= %s",
+            (amount, src, amount),
+        )
+        if cur.rowcount != 1:
+            refuse("not enough money")
+        conn.execute("UPDATE accounts SET balance = balance + %s WHERE id = %s", (amount, dst))
+    return {"ok": True}

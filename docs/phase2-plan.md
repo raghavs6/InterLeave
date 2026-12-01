@@ -60,3 +60,4 @@ Each step has its own file in [`docs/phase2/`](phase2/): the design before the c
 - Step 2: [schema and fast reset](phase2/step2-reset.md)
 - Step 3: [coupon pair](phase2/step3-coupon.md)
 - Step 4: [stock pair](phase2/step4-stock.md)
+- Step 5: [transfer pair](phase2/step5-transfer.md)
