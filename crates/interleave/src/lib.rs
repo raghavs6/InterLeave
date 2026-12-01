@@ -17,10 +17,12 @@ use tokio::task::JoinSet;
 
 mod decode;
 mod frame;
+mod http;
 mod startup;
 mod trace;
 mod track;
 
+pub use http::serve_http;
 pub use trace::{Event, TraceReceiver, TraceSender, channel as trace_channel, spawn_writer};
 pub use track::Run;
 
@@ -39,8 +41,8 @@ pub struct Cli {
 pub enum Command {
     /// Run a passthrough proxy between the app and Postgres.
     Proxy(ProxyArgs),
-    /// Record mode: run the SQL proxy, and (from phase 3 step 2) an HTTP proxy
-    /// in front of the app, so each statement is tagged with its request.
+    /// Record mode: an HTTP proxy in front of the app and the SQL proxy behind
+    /// it, in one program. Requests go to the app one at a time.
     Record(RecordArgs),
 }
 
@@ -50,6 +52,18 @@ pub enum Command {
 pub struct RecordArgs {
     #[command(flatten)]
     pub sql: ProxyArgs,
+
+    /// Address where the driver (your tests, a script, a browser) sends HTTP requests.
+    #[arg(long, default_value = "127.0.0.1:8080")]
+    pub http_listen: SocketAddr,
+
+    /// Address of your app's HTTP server (plain HTTP/1.1, no TLS).
+    #[arg(long, default_value = "127.0.0.1:8000")]
+    pub app: SocketAddr,
+
+    /// Largest request body to accept, in bytes. A larger one gets 413 (D-079).
+    #[arg(long, default_value = "1048576")]
+    pub max_body: usize,
 }
 
 #[derive(Debug, Args)]
@@ -313,6 +327,30 @@ mod tests {
         assert_eq!(args.sql.upstream, "127.0.0.1:5432".parse().unwrap());
         assert_eq!(args.sql.trace, PathBuf::from("trace.jsonl"));
         assert_eq!(args.sql.startup_timeout, Duration::from_secs(60));
+        assert_eq!(args.http_listen, "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(args.app, "127.0.0.1:8000".parse().unwrap());
+        assert_eq!(args.max_body, 1024 * 1024);
+    }
+
+    #[test]
+    fn record_reads_the_http_flags() {
+        let cli = parse(&[
+            "interleave",
+            "record",
+            "--http-listen",
+            "127.0.0.1:9090",
+            "--app",
+            "127.0.0.1:3000",
+            "--max-body",
+            "10",
+        ])
+        .expect("all flags are valid");
+        let Command::Record(args) = cli.command else {
+            panic!("expected the record command");
+        };
+        assert_eq!(args.http_listen, "127.0.0.1:9090".parse().unwrap());
+        assert_eq!(args.app, "127.0.0.1:3000".parse().unwrap());
+        assert_eq!(args.max_body, 10);
     }
 
     #[test]

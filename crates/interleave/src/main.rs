@@ -1,21 +1,58 @@
 use clap::Parser;
-use interleave::{Cli, Command, ProxyArgs};
+use interleave::{Cli, Command, ProxyArgs, RecordArgs};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Command::Proxy(args) => run_proxy(args).await,
-        // Step 1 of phase 3: record mode runs only the SQL side for now (D-077).
-        Command::Record(args) => run_proxy(args.sql).await,
+        Command::Record(args) => run_record(args).await,
     }
+}
+
+/// Run the HTTP proxy and the SQL proxy side by side until SIGINT or SIGTERM.
+async fn run_record(args: RecordArgs) -> Result<(), Box<dyn std::error::Error>> {
+    // Bind first, so a busy port fails before anything runs.
+    let http = interleave::bind(args.http_listen).await?;
+    // One signal must stop both halves. A watch channel lets many tasks wait
+    // for one change: the HTTP half waits on a receiver, and `run_proxy`'s
+    // signal future sends the change when it fires.
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(());
+    let http_stopped = async move {
+        // An error means the sender is gone, which also means "stop".
+        let _ = stop_rx.changed().await;
+    };
+    let http_task = tokio::spawn(interleave::serve_http(
+        http,
+        args.app,
+        args.max_body,
+        http_stopped,
+    ));
+    let result = run_proxy_until(args.sql, move || {
+        let _ = stop_tx.send(());
+    })
+    .await;
+    http_task.await??;
+    result
 }
 
 /// Run the SQL proxy until SIGINT or SIGTERM, then flush the trace.
 async fn run_proxy(args: ProxyArgs) -> Result<(), Box<dyn std::error::Error>> {
+    run_proxy_until(args, || {}).await
+}
+
+/// Like `run_proxy`, and call `on_stop` when the signal comes.
+async fn run_proxy_until(
+    args: ProxyArgs,
+    on_stop: impl FnOnce(),
+) -> Result<(), Box<dyn std::error::Error>> {
     // Set up the signal handlers first, so a signal that comes during
     // startup is not missed (D-062).
-    let shutdown = shutdown_signal()?;
+    let signal = shutdown_signal()?;
+    let shutdown = async move {
+        signal.await;
+        on_stop();
+    };
     let listener = interleave::bind(args.listen).await?;
     let (trace, events) = interleave::trace_channel();
     let writer = interleave::spawn_writer(&args.trace, events)?;
