@@ -855,3 +855,15 @@ Rules (also in `AGENTS.md`, section 2):
   - Restart the app for every run: about 2 s per run, and more moving parts.
 - **Open for phase 6:** D-012 assumed the template copy between runs. Under a real app with a pool it breaks or slows the app. Phase 6 must choose: reset in place, restart the app, or let the proxy reconnect upstream after a reset. This entry does not change D-012; phase 6 will.
 - **Learn:** A reset that is fast for the database can be slow for the app. Measure the whole system, not one part.
+
+## D-071: Prove each planted bug by hand with `by_hand.py`, through the proxy
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** `examples/vulnshop/by_hand.py <pair>` opens two sessions, A and B, through the proxy, and runs the app's SQL one statement at a time in the bad order. A third, direct connection resets the data first, asks `pg_blocking_pids` about any statement that does not finish within 0.5 s, and runs the invariant query at the end. Each statement runs on its own thread, so a waiting statement does not stop the script.
+- **Why:** A planted bug must be proved real before we build a tool to find it. Hand-stepping gives the same proof every time, with no luck. It is also exactly what the gate will automate, so it shows where the gate must hold and what it will see. Through the proxy, it also checks that the proxy carries blocked statements and error answers (23505, 40001) correctly. Checked: all 4 racy endpoints broke their invariant; all 4 safe twins kept it.
+- **Rejected:**
+  - Two interactive `psql` windows: the same proof, but not repeatable from a script, and the output cannot go into the docs.
+  - Rely on the ungated baseline only: it may hit the bug 0 times in 200, and then it proves nothing.
+- **Learn:** Before you automate a schedule, run it by hand once and write down what each side sees.
+
