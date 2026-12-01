@@ -28,6 +28,7 @@ Early. Nothing is ready to use yet.
 
 - Done: project plan, rules, and decision log.
 - Done: phase 1, a proxy that passes all traffic through and writes every SQL statement to `trace.jsonl`.
+- Done: phase 2, [vulnshop](examples/vulnshop/), an example app with four planted race bugs and a safe twin for each, tested through the proxy.
 - Later: find risky reads, the gate, the bug check, and reports. See the build plan in [PROJECT.md](PROJECT.md).
 
 ## Build and run (phase 1)

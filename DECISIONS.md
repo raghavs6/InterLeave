@@ -832,3 +832,85 @@ Rules (also in `AGENTS.md`, section 2):
   - Let uvicorn pick port 0 and parse its log line: depends on uvicorn's log text.
   - A pytest suite: the Rust test already owns the proxy and reads the trace.
 - **Learn:** For a test client, the smallest protocol subset that the test needs is often a few lines. Add the full library when the product needs it.
+
+## D-069: vulnshop's schema, seed and `reset.py`; resets bypass the proxy
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** `examples/vulnshop/schema.sql` holds the tables and `seed.sql` the starting rows. Each bug pair has its own rows (for example coupon `SAVE10` for `/redeem`, `SAFE10` for `/redeem_safe`). `reset.py --template` builds `<db>_template` from both files; `fresh(db)` drops `<db>` and copies it from the template (D-012). The database name is an argument (`--db`, default `vulnshop`), so tests can use their own databases. Resets connect to Postgres directly, using `ADMIN_DATABASE_URL` (default: libpq env vars with `dbname=postgres`).
+- **Why:** Own rows per pair means a racy run and a safe run never change each other's data. A database name argument lets several tests run at the same time. Going around the proxy keeps reset SQL out of the trace, so the trace holds only the app's statements.
+- **Rejected:**
+  - One shared set of rows for both twins: a run of one twin would change the start state of the other.
+  - Reset through the proxy: the trace would mix setup SQL with app SQL.
+- **Learn:** Keep test setup out of the thing you measure.
+
+## D-070: Between runs, reset the data in place; the template copy is only for a fresh start
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** While the app runs, `reset_data()` empties every table with `TRUNCATE ... RESTART IDENTITY` and loads `seed.sql` again, in one transaction (about 10 ms). The template copy (`fresh`) runs only before the app starts. The app's pool has no connection check.
+- **Why:** Checked: `DROP DATABASE ... WITH (FORCE)` closes the app's pooled connections. Without a pool check, the next 3 requests answered 500. With psycopg_pool's check, the first request after a reset took 7.1 s, because the pool backs off 1 s, 2 s, 4 s on dead connections. Neither works for 200 runs in a row. Truncating in place keeps the connections alive.
+- **Rejected:**
+  - Template copy between runs with a pool check: 7 s per run.
+  - Restart the app for every run: about 2 s per run, and more moving parts.
+- **Open for phase 6:** D-012 assumed the template copy between runs. Under a real app with a pool it breaks or slows the app. Phase 6 must choose: reset in place, restart the app, or let the proxy reconnect upstream after a reset. This entry does not change D-012; phase 6 will.
+- **Learn:** A reset that is fast for the database can be slow for the app. Measure the whole system, not one part.
+
+## D-071: Prove each planted bug by hand with `by_hand.py`, through the proxy
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** `examples/vulnshop/by_hand.py <pair>` opens two sessions, A and B, through the proxy, and runs the app's SQL one statement at a time in the bad order. A third, direct connection resets the data first, asks `pg_blocking_pids` about any statement that does not finish within 0.5 s, and runs the invariant query at the end. Each statement runs on its own thread, so a waiting statement does not stop the script.
+- **Why:** A planted bug must be proved real before we build a tool to find it. Hand-stepping gives the same proof every time, with no luck. It is also exactly what the gate will automate, so it shows where the gate must hold and what it will see. Through the proxy, it also checks that the proxy carries blocked statements and error answers (23505, 40001) correctly. Checked: all 4 racy endpoints broke their invariant; all 4 safe twins kept it.
+- **Rejected:**
+  - Two interactive `psql` windows: the same proof, but not repeatable from a script, and the output cannot go into the docs.
+  - Rely on the ungated baseline only: it may hit the bug 0 times in 200, and then it proves nothing.
+- **Learn:** Before you automate a schedule, run it by hand once and write down what each side sees.
+
+## D-072: Lock waits happen in more places than the gate plan assumed
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** Record, for phases 5 and 6, where each pair waits (all seen with `by_hand.py` and `pg_blocking_pids`):
+
+  | Endpoint | Does B wait for A? | When |
+  |---|---|---|
+  | `/redeem` | no | |
+  | `/redeem_safe` (unique) | yes, at B's `INSERT` | after both reads; then 23505 |
+  | `/buy` | no | |
+  | `/buy_safe` (`FOR UPDATE`) | yes, at B's **read** | while the gate would hold A |
+  | `/transfer` (racy) | yes, at B's `UPDATE` | after both reads |
+  | `/transfer_safe` (atomic) | yes, at B's `UPDATE` | no read at all; 0 rows after the wait |
+  | `/oncall/leave` | no | |
+  | `/oncall/leave_safe` (SERIALIZABLE) | no | 40001 at B's `COMMIT` |
+
+  Rule for phase 5: only a wait that starts **while the gate holds A** means "safe, release A now". A wait after the release says nothing. Rule for phase 6: the oracle judges by the data and the answers (a 409 with correct data is safe), not by lock waits.
+- **Why:** The proposal assumed the unique-constraint twin fails without waiting. It waits. And the racy `/transfer` waits too. A gate that treated any wait as "safe" would call a real bug safe.
+- **Rejected:**
+  - "Any lock wait means safe": wrong for `/transfer`.
+- **Learn:** "Blocked" and "correct" are different things. A lock can make the second writer wait and still let it write a stale value.
+
+## D-073: The ungated baseline uses a barrier, a start spread flag, and 200 runs x 5
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** `examples/vulnshop/race.py` runs each endpoint 200 times, 5 repeats. Each run resets the data in place, sends the two requests from two threads released by a barrier, and checks the invariant in Postgres. `--jitter-ms N` delays the second request by a random 0 to N ms. It reports failures per repeat, average, range, and the HTTP status pairs. Python, with the standard library's `urllib` and `threading` only.
+- **Why:** A barrier gives the worst case (same start). The spread gives cases closer to real users. Measured: with no spread the racy endpoints fail about 199 of 200; with 0 to 20 ms, 21 to 31; with 0 to 100 ms, 6 to 8. Safe twins: 0 of 1,000 at every spread. So one number would mislead; the spread must be part of every reported baseline. Through the proxy versus direct (0 to 20 ms), the ranges overlap for 3 of 4 endpoints, so we cannot claim the proxy changes the rate.
+- **Rejected:**
+  - A Rust load driver now: phase 6 builds the real Rust driver; a copy now would be thrown away (proposal P2-F).
+  - One fixed spread: hides that the rate depends on timing.
+  - `aiohttp` or `requests`: new packages for two POSTs.
+- **Open:** `PROJECT.md`'s success target says "versus some of 200 ungated runs". That stays true, but phase 9 should report the gated result next to ungated results at named spreads.
+- **Learn:** A race rate is a property of the timing you chose, not of the code alone. Always report the timing with the rate.
+
+## D-074: Endpoint tests compare exact (kind, SQL) lists and run each test on its own database
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** `every_endpoint_has_its_sql_in_the_trace` sends 10 requests one at a time and compares each request's trace with the exact expected list of (kind, SQL); for racy endpoints it also checks "SELECT from T, then UPDATE or INSERT on T". `two_requests_at_once_go_through_the_proxy` sends two `/buy_safe` requests at once and checks 200 + 409, no hang, and two different connections. Each test builds its own database with `reset.py --template --db <name>` (`vulnshop_test_trace`, `vulnshop_test_pair`), because tests in one file run at the same time. `start_app` takes the database name as an option, so the step 1 health test is unchanged.
+- **Why:** An exact list catches a lost, extra or changed statement, like D-054. The pattern check states, in code, the input phase 4's analyzer needs. The concurrent `FOR UPDATE` test is the first test where Postgres makes one proxied connection wait for another; the gate will depend on that path. Own databases stop one test's reset from changing another test's data. Checked: with `FOR UPDATE` removed from the app, both tests failed.
+- **Rejected:**
+  - Only the pattern check: would miss a lost `COMMIT` or a changed statement.
+  - The concurrent test on the racy `/buy`: its result depends on timing (199 of 200), so the test would be flaky.
+  - One shared database with tests run one at a time (`--test-threads=1`): slower, and easy to forget.
+- **Learn:** When tests share a real database, give each test its own copy instead of making them take turns.
