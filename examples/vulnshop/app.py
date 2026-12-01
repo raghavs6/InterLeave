@@ -88,3 +88,30 @@ def redeem_safe(code: str):
     except errors.UniqueViolation:
         refuse("coupon already used")
     return {"ok": True}
+
+
+# --- Stock pair: oversell -------------------------------------------------------------
+
+
+@app.post("/buy")
+def buy(product: int):
+    """RACY: read the stock, then write stock - 1 computed in Python."""
+    with pool.connection() as conn:
+        row = conn.execute("SELECT stock FROM products WHERE id = %s", (product,)).fetchone()
+        if row is None or row[0] < 1:
+            refuse("out of stock")
+        conn.execute("UPDATE products SET stock = %s WHERE id = %s", (row[0] - 1, product))
+        conn.execute("INSERT INTO orders (product_id) VALUES (%s)", (product,))
+    return {"ok": True}
+
+
+@app.post("/buy_safe")
+def buy_safe(product: int):
+    """SAFE: FOR UPDATE locks the row at the read. The second request waits, then reads 0."""
+    with pool.connection() as conn:
+        row = conn.execute("SELECT stock FROM products WHERE id = %s FOR UPDATE", (product,)).fetchone()
+        if row is None or row[0] < 1:
+            refuse("out of stock")
+        conn.execute("UPDATE products SET stock = %s WHERE id = %s", (row[0] - 1, product))
+        conn.execute("INSERT INTO orders (product_id) VALUES (%s)", (product,))
+    return {"ok": True}
