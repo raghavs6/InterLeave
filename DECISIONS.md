@@ -889,3 +889,16 @@ Rules (also in `AGENTS.md`, section 2):
 - **Rejected:**
   - "Any lock wait means safe": wrong for `/transfer`.
 - **Learn:** "Blocked" and "correct" are different things. A lock can make the second writer wait and still let it write a stale value.
+
+## D-073: The ungated baseline uses a barrier, a start spread flag, and 200 runs x 5
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** `examples/vulnshop/race.py` runs each endpoint 200 times, 5 repeats. Each run resets the data in place, sends the two requests from two threads released by a barrier, and checks the invariant in Postgres. `--jitter-ms N` delays the second request by a random 0 to N ms. It reports failures per repeat, average, range, and the HTTP status pairs. Python, with the standard library's `urllib` and `threading` only.
+- **Why:** A barrier gives the worst case (same start). The spread gives cases closer to real users. Measured: with no spread the racy endpoints fail about 199 of 200; with 0 to 20 ms, 21 to 31; with 0 to 100 ms, 6 to 8. Safe twins: 0 of 1,000 at every spread. So one number would mislead; the spread must be part of every reported baseline. Through the proxy versus direct (0 to 20 ms), the ranges overlap for 3 of 4 endpoints, so we cannot claim the proxy changes the rate.
+- **Rejected:**
+  - A Rust load driver now: phase 6 builds the real Rust driver; a copy now would be thrown away (proposal P2-F).
+  - One fixed spread: hides that the rate depends on timing.
+  - `aiohttp` or `requests`: new packages for two POSTs.
+- **Open:** `PROJECT.md`'s success target says "versus some of 200 ungated runs". That stays true, but phase 9 should report the gated result next to ungated results at named spreads.
+- **Learn:** A race rate is a property of the timing you chose, not of the code alone. Always report the timing with the rate.

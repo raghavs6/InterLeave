@@ -14,3 +14,19 @@ DATABASE_URL=postgresql://postgres@127.0.0.1:6432/vulnshop uvicorn app:app --por
 
 curl localhost:8000/health    # {"ok":true}; trace.jsonl shows BEGIN, SELECT 1, COMMIT
 ```
+
+## Endpoints
+
+| Bug kind | Racy | Safe twin (the fix) |
+|---|---|---|
+| Check-then-insert | `POST /redeem?code=SAVE10` | `POST /redeem_safe?code=SAFE10` (unique constraint) |
+| Oversell | `POST /buy?product=1` | `POST /buy_safe?product=2` (`FOR UPDATE`) |
+| Lost update | `POST /transfer?src=1&dst=2&amount=60` | `POST /transfer_safe?src=3&dst=4&amount=60` (atomic `UPDATE ... WHERE`) |
+| Write skew | `POST /oncall/leave?doctor=1` (and `2`) | `POST /oncall/leave_safe?doctor=3` (and `4`) (SERIALIZABLE) |
+
+## Tools
+
+- `reset.py`: build the template, or make a fresh database from it. `reset_data()` resets in place while the app runs.
+- `by_hand.py coupon|stock|transfer|oncall`: two sessions run the bad order one statement at a time, through the proxy. Proves each bug.
+- `race.py`: the ungated baseline. Two requests at once, 200 runs x 5, invariant check after each run. `--jitter-ms N` spreads the start.
+

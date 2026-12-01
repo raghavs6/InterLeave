@@ -82,13 +82,45 @@ fn free_port() -> u16 {
         .port()
 }
 
+const APP_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/vulnshop");
+
+fn python() -> String {
+    std::env::var("INTERLEAVE_PYTHON").unwrap_or_else(|_| "python3".into())
+}
+
+/// Build `<db>_template` from vulnshop's schema and seed, and a fresh `<db>` from it,
+/// with `reset.py` straight on the test Postgres (D-069). Each test uses its own `db`,
+/// so tests that run at the same time do not reset each other's data.
+async fn fresh_db(db: &str) {
+    let pg = upstream();
+    let run = Command::new(python())
+        .args([&format!("{APP_DIR}/reset.py"), "--template", "--db", db])
+        .env("PGHOST", pg.ip().to_string())
+        .env("PGPORT", pg.port().to_string())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(APP_TIMEOUT, run)
+        .await
+        .expect("reset.py finishes in time")
+        .expect("can run reset.py");
+    assert!(
+        out.status.success(),
+        "reset.py --db {db} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Start vulnshop with uvicorn, with DATABASE_URL pointed at the proxy.
+/// `db` names the database; `None` leaves it to libpq (PGDATABASE, then the user name).
 /// `kill_on_drop` stops it when the test ends, also on a failure.
-fn start_app(proxy: SocketAddr, port: u16) -> Child {
-    let python = std::env::var("INTERLEAVE_PYTHON").unwrap_or_else(|_| "python3".into());
-    let app_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/vulnshop");
-    // No user or database in the URL: libpq reads PGUSER and PGDATABASE, like the other tests.
-    let database_url = format!("postgresql://{proxy}");
+fn start_app(proxy: SocketAddr, port: u16, db: Option<&str>) -> Child {
+    let python = python();
+    let app_dir = APP_DIR;
+    // No user in the URL: libpq reads PGUSER, like the other tests.
+    let database_url = match db {
+        Some(db) => format!("postgresql://{proxy}/{db}"),
+        None => format!("postgresql://{proxy}"),
+    };
     Command::new(&python)
         .args(["-m", "uvicorn", "--app-dir", app_dir, "app:app"])
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
@@ -159,7 +191,7 @@ fn queries(runs: &Mutex<Vec<Event>>) -> Vec<(u64, String)> {
 async fn health_goes_through_the_proxy_and_is_traced() {
     let (proxy, runs, errors) = start_proxy().await;
     let port = free_port();
-    let _app = wait_until_ready(start_app(proxy, port), port).await;
+    let _app = wait_until_ready(start_app(proxy, port, None), port).await;
 
     // The readiness check already called /health. Forget its lines, then call once more.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -183,6 +215,251 @@ async fn health_goes_through_the_proxy_and_is_traced() {
         got.iter().all(|(conn, _)| *conn == got[0].0),
         "one request uses one connection: {got:?}"
     );
+    assert_eq!(
+        *errors.lock().expect("never poisoned"),
+        Vec::<String>::new()
+    );
+}
+
+/// (kind, SQL) of a run, for comparing with expected lists.
+fn kind_and_sql(run: &Run) -> (&'static str, String) {
+    match run {
+        Run::Query { sql } => ("query", sql.clone()),
+        Run::Execute { sql, .. } => ("execute", sql.clone()),
+    }
+}
+
+/// Send one request, and return its status and the runs it caused, in order.
+/// Call only when no other request is running, so every new run belongs to this one.
+async fn traced(
+    port: u16,
+    runs: &Mutex<Vec<Event>>,
+    path: &str,
+) -> (u16, Vec<(&'static str, String)>) {
+    runs.lock().expect("never poisoned").clear();
+    let (status, body) = http(port, "POST", path).await.expect("app answers");
+    assert!(status == 200 || status == 409, "{path}: {status} {body}");
+    // The transaction ends before the app answers. Its last line can arrive a moment
+    // after the answer, because the proxy reports a run right after it forwards it.
+    for _ in 0..500 {
+        let done =
+            runs.lock().expect("never poisoned").iter().any(
+                |e| matches!(&e.run, Run::Query { sql } if sql == "COMMIT" || sql == "ROLLBACK"),
+            );
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let got = runs
+        .lock()
+        .expect("never poisoned")
+        .iter()
+        .map(|e| kind_and_sql(&e.run))
+        .collect();
+    (status, got)
+}
+
+/// Build an expected list from short lines: "Q sql" for a simple Query, "E sql" for an Execute.
+fn expected(lines: &[&str]) -> Vec<(&'static str, String)> {
+    lines
+        .iter()
+        .map(|line| match line.split_once(' ') {
+            Some(("Q", sql)) => ("query", sql.to_string()),
+            Some(("E", sql)) => ("execute", sql.to_string()),
+            _ => panic!("bad expected line {line:?}"),
+        })
+        .collect()
+}
+
+/// The pattern the analyzer will look for (phase 4): a SELECT that reads `table`,
+/// and after it an UPDATE or INSERT that writes `table`.
+fn reads_then_writes(trace: &[(&'static str, String)], table: &str) -> bool {
+    let read = trace
+        .iter()
+        .position(|(_, sql)| sql.starts_with("SELECT") && sql.contains(&format!("FROM {table} ")));
+    let write = trace.iter().rposition(|(_, sql)| {
+        sql.starts_with(&format!("UPDATE {table} "))
+            || sql.starts_with(&format!("INSERT INTO {table} "))
+    });
+    matches!((read, write), (Some(r), Some(w)) if r < w)
+}
+
+#[tokio::test]
+async fn every_endpoint_has_its_sql_in_the_trace() {
+    fresh_db("vulnshop_test_trace").await;
+    let (proxy, runs, errors) = start_proxy().await;
+    let port = free_port();
+    let _app = wait_until_ready(start_app(proxy, port, Some("vulnshop_test_trace")), port).await;
+
+    // (request, expected status, expected runs, table that the racy pattern reads and writes)
+    let cases: [(&str, u16, Vec<_>, Option<&str>); 10] = [
+        (
+            "/redeem?code=SAVE10",
+            200,
+            expected(&[
+                "Q BEGIN",
+                "E SELECT used FROM coupons WHERE code = $1",
+                "E INSERT INTO redemptions (code) VALUES ($1)",
+                "E UPDATE coupons SET used = true WHERE code = $1",
+                "Q COMMIT",
+            ]),
+            Some("coupons"),
+        ),
+        // Refused: the app raises inside the transaction, so psycopg rolls it back.
+        (
+            "/redeem?code=SAVE10",
+            409,
+            expected(&[
+                "Q BEGIN",
+                "E SELECT used FROM coupons WHERE code = $1",
+                "Q ROLLBACK",
+            ]),
+            None,
+        ),
+        (
+            "/redeem_safe?code=SAFE10",
+            200,
+            expected(&[
+                "Q BEGIN",
+                "E SELECT used FROM coupons WHERE code = $1",
+                "E INSERT INTO redemptions_safe (code) VALUES ($1)",
+                "E UPDATE coupons SET used = true WHERE code = $1",
+                "Q COMMIT",
+            ]),
+            None,
+        ),
+        (
+            "/buy?product=1",
+            200,
+            expected(&[
+                "Q BEGIN",
+                "E SELECT stock FROM products WHERE id = $1",
+                "E UPDATE products SET stock = $1 WHERE id = $2",
+                "E INSERT INTO orders (product_id) VALUES ($1)",
+                "Q COMMIT",
+            ]),
+            Some("products"),
+        ),
+        (
+            "/buy_safe?product=2",
+            200,
+            expected(&[
+                "Q BEGIN",
+                "E SELECT stock FROM products WHERE id = $1 FOR UPDATE",
+                "E UPDATE products SET stock = $1 WHERE id = $2",
+                "E INSERT INTO orders (product_id) VALUES ($1)",
+                "Q COMMIT",
+            ]),
+            None,
+        ),
+        (
+            "/transfer?src=1&dst=2&amount=60",
+            200,
+            expected(&[
+                "Q BEGIN",
+                "E SELECT balance FROM accounts WHERE id = $1",
+                "E UPDATE accounts SET balance = $1 WHERE id = $2",
+                "E UPDATE accounts SET balance = balance + $1 WHERE id = $2",
+                "Q COMMIT",
+            ]),
+            Some("accounts"),
+        ),
+        // No read before the write: nothing for the analyzer to flag.
+        (
+            "/transfer_safe?src=3&dst=4&amount=60",
+            200,
+            expected(&[
+                "Q BEGIN",
+                "E UPDATE accounts SET balance = balance - $1 WHERE id = $2 AND balance >= $3",
+                "E UPDATE accounts SET balance = balance + $1 WHERE id = $2",
+                "Q COMMIT",
+            ]),
+            None,
+        ),
+        (
+            "/oncall/leave?doctor=1",
+            200,
+            expected(&[
+                "Q BEGIN",
+                "E SELECT shift FROM doctors WHERE id = $1",
+                "E SELECT count(*) FROM doctors WHERE shift = $1 AND on_call",
+                "E UPDATE doctors SET on_call = false WHERE id = $1",
+                "Q COMMIT",
+            ]),
+            Some("doctors"),
+        ),
+        (
+            "/oncall/leave_safe?doctor=3",
+            200,
+            expected(&[
+                "Q BEGIN",
+                "Q SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                "E SELECT shift FROM doctors WHERE id = $1",
+                "E SELECT count(*) FROM doctors WHERE shift = $1 AND on_call",
+                "E UPDATE doctors SET on_call = false WHERE id = $1",
+                "Q COMMIT",
+            ]),
+            None,
+        ),
+        (
+            "/oncall/leave_safe?doctor=4",
+            409,
+            expected(&[
+                "Q BEGIN",
+                "Q SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                "E SELECT shift FROM doctors WHERE id = $1",
+                "E SELECT count(*) FROM doctors WHERE shift = $1 AND on_call",
+                "Q ROLLBACK",
+            ]),
+            None,
+        ),
+    ];
+    for (path, want_status, want_runs, racy_table) in cases {
+        let (status, got) = traced(port, &runs, path).await;
+        assert_eq!(status, want_status, "{path}");
+        assert_eq!(got, want_runs, "{path}");
+        if let Some(table) = racy_table {
+            assert!(
+                reads_then_writes(&got, table),
+                "{path} should read, then write {table}"
+            );
+        }
+    }
+    assert_eq!(
+        *errors.lock().expect("never poisoned"),
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn two_requests_at_once_go_through_the_proxy() {
+    fresh_db("vulnshop_test_pair").await;
+    let (proxy, runs, errors) = start_proxy().await;
+    let port = free_port();
+    let _app = wait_until_ready(start_app(proxy, port, Some("vulnshop_test_pair")), port).await;
+
+    // FOR UPDATE: the second request waits at its read for the first one's row lock,
+    // through the proxy. Both must finish (no hang), and exactly one buys the last item.
+    runs.lock().expect("never poisoned").clear();
+    let (a, b) = tokio::join!(
+        http(port, "POST", "/buy_safe?product=2"),
+        http(port, "POST", "/buy_safe?product=2")
+    );
+    let mut statuses = [a.expect("answer").0, b.expect("answer").0];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
+
+    // The two requests ran on two different proxied connections at the same time.
+    let reads: std::collections::HashSet<u64> = runs
+        .lock()
+        .expect("never poisoned")
+        .iter()
+        .filter(|e| matches!(&e.run, Run::Execute { sql, .. } if sql.contains("FOR UPDATE")))
+        .map(|e| e.conn)
+        .collect();
+    assert_eq!(reads.len(), 2, "two requests, two connections: {reads:?}");
     assert_eq!(
         *errors.lock().expect("never poisoned"),
         Vec::<String>::new()
