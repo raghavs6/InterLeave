@@ -146,3 +146,44 @@ def transfer_safe(src: int, dst: int, amount: int):
             refuse("not enough money")
         conn.execute("UPDATE accounts SET balance = balance + %s WHERE id = %s", (amount, dst))
     return {"ok": True}
+
+
+# --- On-call pair: write skew ---------------------------------------------------------
+
+
+@app.post("/oncall/leave")
+def oncall_leave(doctor: int):
+    """RACY: "is someone else on call?", then take myself off. Two doctors can both see 2
+    on call, and both leave. Each writes a different row, so no lock stops them."""
+    with pool.connection() as conn:
+        row = conn.execute("SELECT shift FROM doctors WHERE id = %s", (doctor,)).fetchone()
+        if row is None:
+            refuse("unknown doctor")
+        (on_call,) = conn.execute(
+            "SELECT count(*) FROM doctors WHERE shift = %s AND on_call", (row[0],)
+        ).fetchone()
+        if on_call < 2:
+            refuse("you are the last one on call")
+        conn.execute("UPDATE doctors SET on_call = false WHERE id = %s", (doctor,))
+    return {"ok": True}
+
+
+@app.post("/oncall/leave_safe")
+def oncall_leave_safe(doctor: int):
+    """SAFE: the same steps under SERIALIZABLE. Postgres sees that the two transactions
+    read what the other wrote, and fails one with a serialization error (SQLSTATE 40001)."""
+    try:
+        with pool.connection() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            row = conn.execute("SELECT shift FROM doctors WHERE id = %s", (doctor,)).fetchone()
+            if row is None:
+                refuse("unknown doctor")
+            (on_call,) = conn.execute(
+                "SELECT count(*) FROM doctors WHERE shift = %s AND on_call", (row[0],)
+            ).fetchone()
+            if on_call < 2:
+                refuse("you are the last one on call")
+            conn.execute("UPDATE doctors SET on_call = false WHERE id = %s", (doctor,))
+    except errors.SerializationFailure:
+        refuse("another doctor changed the rota at the same time; try again")
+    return {"ok": True}
