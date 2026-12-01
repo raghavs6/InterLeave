@@ -867,3 +867,25 @@ Rules (also in `AGENTS.md`, section 2):
   - Rely on the ungated baseline only: it may hit the bug 0 times in 200, and then it proves nothing.
 - **Learn:** Before you automate a schedule, run it by hand once and write down what each side sees.
 
+## D-072: Lock waits happen in more places than the gate plan assumed
+
+- **Date:** 2026-12-01
+- **Status:** Accepted
+- **Decision:** Record, for phases 5 and 6, where each pair waits (all seen with `by_hand.py` and `pg_blocking_pids`):
+
+  | Endpoint | Does B wait for A? | When |
+  |---|---|---|
+  | `/redeem` | no | |
+  | `/redeem_safe` (unique) | yes, at B's `INSERT` | after both reads; then 23505 |
+  | `/buy` | no | |
+  | `/buy_safe` (`FOR UPDATE`) | yes, at B's **read** | while the gate would hold A |
+  | `/transfer` (racy) | yes, at B's `UPDATE` | after both reads |
+  | `/transfer_safe` (atomic) | yes, at B's `UPDATE` | no read at all; 0 rows after the wait |
+  | `/oncall/leave` | no | |
+  | `/oncall/leave_safe` (SERIALIZABLE) | no | 40001 at B's `COMMIT` |
+
+  Rule for phase 5: only a wait that starts **while the gate holds A** means "safe, release A now". A wait after the release says nothing. Rule for phase 6: the oracle judges by the data and the answers (a 409 with correct data is safe), not by lock waits.
+- **Why:** The proposal assumed the unique-constraint twin fails without waiting. It waits. And the racy `/transfer` waits too. A gate that treated any wait as "safe" would call a real bug safe.
+- **Rejected:**
+  - "Any lock wait means safe": wrong for `/transfer`.
+- **Learn:** "Blocked" and "correct" are different things. A lock can make the second writer wait and still let it write a stale value.
