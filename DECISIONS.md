@@ -914,3 +914,49 @@ Rules (also in `AGENTS.md`, section 2):
   - The concurrent test on the racy `/buy`: its result depends on timing (199 of 200), so the test would be flaky.
   - One shared database with tests run one at a time (`--test-threads=1`): slower, and easy to forget.
 - **Learn:** When tests share a real database, give each test its own copy instead of making them take turns.
+
+## D-082: The AI PR reviewer is Google's run-gemini-cli Action, paid for with an API key
+
+- **Date:** 2026-12-04
+- **Status:** Accepted
+- **Decision:** A Gemini model reviews each PR through Google's `run-gemini-cli` GitHub Action. It signs in with a Gemini API key from Google AI Studio, stored as the repo secret `GEMINI_API_KEY`. To pay for it, Raghav can claim the monthly Google Cloud credits that come with his Google AI subscription in AI Studio and link them to the key's project.
+- **Why:** It is Google's own Action, its whole setup is files in the repo we can read and review, and it posts inline comments on exact lines. A Google AI subscription cannot sign in from CI: Gemini CLI stopped serving AI Pro / Ultra sign-ins on 2026-06-18, and the subscription gives no API quota by itself. Its monthly Cloud credits can pay for API key use, which also moves the key off the free tier (free-tier prompts may be used by Google to improve its products, and the free quota is small).
+- **Rejected:**
+  - Gemini Code Assist GitHub app: the free version shut down on 2026-07-17. The enterprise version needs a billed Google Cloud project and Developer Connect, and is still in Preview.
+  - Our own Action that sends the diff in one API call: we would maintain it, it sees only the diff, and it posts one big comment, not inline comments.
+- **Learn:** Check that a free service still exists before you build on it. AI developer tools change their plans every few months.
+
+## D-083: CI runs fmt, clippy and tests against a real Postgres on every PR
+
+- **Date:** 2026-12-04
+- **Status:** Accepted
+- **Decision:** `.github/workflows/ci.yml` runs on every PR and every push to `main`. One job runs `cargo fmt --check`, then `cargo clippy --all-targets -- -D warnings`, then `cargo test`. Postgres 16 runs as a service container on port 55432 with trust auth, like `docker-compose.test.yml`. The runner is pinned to `ubuntu-24.04`, whose image has `psql` and `pgbench`. `Swatinem/rust-cache` caches the build; `actions/setup-python` installs psycopg and the vulnshop packages.
+- **Why:** AGENTS.md asks for these three checks before every commit, but nothing enforced them. An AI reviewer guesses; CI proves. The tests already need a real Postgres and real clients, and a service container gives both with no code change.
+- **Rejected:**
+  - Separate jobs for lint and tests: they would run at the same time, but each job builds the crates again. One job is simpler and the cache is shared.
+  - `ubuntu-latest`: it moves to a new Ubuntu on GitHub's schedule, and `psql` / `pgbench` versions could change under us.
+  - testcontainers inside `cargo test`: a new crate and a code change, for the same result.
+- **Learn:** Make the machine run the rules you wrote down. A rule that only lives in a document gets skipped.
+
+## D-084: The reviewer runs on ready PRs and on request, and only comments
+
+- **Date:** 2026-12-04
+- **Status:** Accepted
+- **Decision:** `.github/workflows/gemini-review.yml` runs when a non-draft PR opens, when a draft PR is marked "Ready for review", or when the owner or a collaborator comments `@gemini-cli /review [extra focus]`. It never runs for PRs from forks. It posts a review with event `COMMENT` only, never `APPROVE` or `REQUEST_CHANGES`. It can read repo files (`read_file`, `glob`, `grep_search`, `list_directory`) but cannot run commands or write files. The Action is pinned to the v0.1.22 commit. It is one workflow file.
+- **Why:** Phase PRs open as drafts while work goes on; a review of half-done work wastes quota and adds noise, so the review waits for "ready". A comment lets us ask for a second review after big changes, with a focus such as "error paths". Forks cannot get the API key. A bot must not approve. Read-only file access lets it check callers around the diff without the risk of running PR code. Pinning the commit means a changed Action cannot see our key until we update it on purpose.
+- **Rejected:**
+  - Google's example layout (a `gemini-dispatch.yml` router plus `gemini-review.yml`): built for several commands (triage, invoke); we use one, so one file is easier to read.
+  - Review on every push (`synchronize`): many reviews of the same PR, uses quota fast. The comment trigger covers this case.
+  - No file tools (Google's default): the reviewer could only see the diff, and many bugs show only with the code around it.
+- **Learn:** Give an automated agent the least power that does the job: read, comment, nothing more.
+
+## D-085: Review rules live in GEMINI.md, the review steps in our own command file
+
+- **Date:** 2026-12-04
+- **Status:** Accepted
+- **Decision:** `GEMINI.md` (repo root, loaded by Gemini CLI by itself) lists what to look for in InterLeave: `unwrap` and unchecked lengths on network bytes, split TCP reads, locks across `.await`, tasks with no stop, waits with no timeout, gate rules, swallowed errors, test rules, and project rules. It also says what not to comment on (format, lint, style). `.gemini/commands/gemini-review.toml` holds the review steps and comment format, based on Google's example, and the workflow calls it as `/gemini-review`.
+- **Why:** Generic reviewers comment on style and miss the bugs that matter for a protocol proxy. A short, specific list points the model at them. Fewer, surer comments are worth more than many guesses. Keeping the steps in our repo pins them: Google's code-review extension loads from its `main` branch on every run and could change.
+- **Rejected:**
+  - Import all of `AGENTS.md`: most of it is about how we work (explain, then build), which would confuse a reviewer.
+  - Use the code-review extension's prompt as is: generic, and not pinned.
+- **Learn:** An AI reviewer is only as good as its instructions. Tell it what a bug looks like in this project, and what to ignore.
