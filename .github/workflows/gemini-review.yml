@@ -8,6 +8,7 @@
 #
 # Setup: add the repository secret GEMINI_API_KEY (Google AI Studio key).
 # Optional repository variable GEMINI_MODEL picks the model; empty means the CLI default.
+# Optional repository variable GEMINI_DEBUG=true logs every model turn (off by default).
 name: Gemini review
 
 on:
@@ -66,6 +67,8 @@ jobs:
         with:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
           gemini_model: ${{ vars.GEMINI_MODEL }}
+          # Repository variable GEMINI_DEBUG=true streams the model's turns into the job log, to see why a run failed.
+          gemini_debug: ${{ fromJSON(vars.GEMINI_DEBUG || false) }}
           github_pr_number: ${{ github.event.pull_request.number || github.event.issue.number }}
           workflow_name: gemini-review
           # Not "/gemini-review": the Action overwrites .gemini/commands/gemini-review.toml with its own copy,
