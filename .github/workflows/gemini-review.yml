@@ -68,12 +68,14 @@ jobs:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
           gemini_model: ${{ vars.GEMINI_MODEL }}
           # Repository variable GEMINI_DEBUG=true streams the model's turns into the job log, to see why a run failed.
-          gemini_debug: true # TEMP: one debug run, revert next commit
+          gemini_debug: ${{ fromJSON(vars.GEMINI_DEBUG || false) }}
           github_pr_number: ${{ github.event.pull_request.number || github.event.issue.number }}
           workflow_name: gemini-review
           # Not "/gemini-review": the Action overwrites .gemini/commands/gemini-review.toml with its own copy,
           # which runs shell commands that our settings block (D-086).
           prompt: /interleave-review
+          # "tools.core" is an allowlist for EVERY tool, MCP tools too: the CLI denies any tool not named here.
+          # So the three GitHub MCP tools must be listed by their full names (mcp_<server>_<tool>) (D-086).
           settings: |-
             {
               "model": { "maxSessionTurns": 25 },
@@ -87,5 +89,9 @@ jobs:
                   "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
                 }
               },
-              "tools": { "core": ["read_file", "glob", "grep_search", "list_directory"] }
+              "tools": {
+                "core": ["read_file", "glob", "grep_search", "list_directory",
+                         "mcp_github_pull_request_read", "mcp_github_pull_request_review_write",
+                         "mcp_github_add_comment_to_pending_review"]
+              }
             }
