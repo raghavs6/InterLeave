@@ -1,0 +1,97 @@
+# Gemini PR reviewer. It reads the PR diff and posts a review with inline comments.
+# It never approves and never requests changes: it only comments (see .gemini/commands/interleave-review.toml).
+#
+# When it runs:
+#   - a non-draft PR opens, or a draft PR is marked "Ready for review";
+#   - the owner or a collaborator comments "@gemini-cli /review [extra focus]" on a PR.
+# PRs from forks never run it, because the job uses the GEMINI_API_KEY secret.
+#
+# Setup: add the repository secret GEMINI_API_KEY (Google AI Studio key).
+# Optional repository variable GEMINI_MODEL picks the model; empty means the CLI default.
+# Optional repository variable GEMINI_DEBUG=true logs every model turn (off by default).
+name: Gemini review
+
+on:
+  pull_request:
+    types: [opened, ready_for_review]
+  issue_comment:
+    types: [created]
+
+concurrency:
+  group: gemini-review-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.draft == false &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, '@gemini-cli /review') &&
+       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout the PR head
+        uses: actions/checkout@v7
+        with:
+          # On a comment event GitHub checks out main by default; we want the PR's code,
+          # so the reviewer can read files around the diff.
+          ref: refs/pull/${{ github.event.pull_request.number || github.event.issue.number }}/head
+          persist-credentials: false
+
+      - name: Write the review context
+        env:
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          COMMENT: ${{ github.event.comment.body }}
+        run: |
+          # Text after "@gemini-cli /review" is extra focus from the person, e.g. "focus on error paths".
+          EXTRA="${COMMENT#@gemini-cli /review}"
+          jq -n --arg repo "$REPOSITORY" --arg pr "$PR_NUMBER" --arg extra "$EXTRA" \
+            '{repository: $repo, pull_request_number: $pr, additional_context: $extra}' \
+            > .gemini/context.json
+
+      - name: Run the Gemini review
+        # Pinned to the v0.1.22 commit: this step receives the API key.
+        uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
+        env:
+          GEMINI_CLI_TRUST_WORKSPACE: "true"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          gemini_model: ${{ vars.GEMINI_MODEL }}
+          # Repository variable GEMINI_DEBUG=true streams the model's turns into the job log, to see why a run failed.
+          gemini_debug: ${{ fromJSON(vars.GEMINI_DEBUG || false) }}
+          github_pr_number: ${{ github.event.pull_request.number || github.event.issue.number }}
+          workflow_name: gemini-review
+          # Not "/gemini-review": the Action overwrites .gemini/commands/gemini-review.toml with its own copy,
+          # which runs shell commands that our settings block (D-086).
+          prompt: /interleave-review
+          # "tools.core" is an allowlist for EVERY tool, MCP tools too: the CLI denies any tool not named here.
+          # So the three GitHub MCP tools must be listed by their full names (mcp_<server>_<tool>) (D-086).
+          settings: |-
+            {
+              "model": { "maxSessionTurns": 25 },
+              "mcpServers": {
+                "github": {
+                  "command": "docker",
+                  "args": ["run", "-i", "--rm", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN",
+                           "ghcr.io/github/github-mcp-server:v0.27.0"],
+                  "includeTools": ["pull_request_read", "pull_request_review_write",
+                                   "add_comment_to_pending_review"],
+                  "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
+                }
+              },
+              "tools": {
+                "core": ["read_file", "glob", "grep_search", "list_directory",
+                         "mcp_github_pull_request_read", "mcp_github_pull_request_review_write",
+                         "mcp_github_add_comment_to_pending_review"]
+              }
+            }
