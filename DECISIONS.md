@@ -981,5 +981,5 @@ Rules (also in `AGENTS.md`, section 2):
 - **Why:** `opentelemetry-api` 1.46.0 came out on 2026-12-04 and changed `get_logger()`. FastAPI calls it on every request, so every vulnshop request answered 500 with a `TypeError`. D-066 pinned only the packages we name, so pip took the new version. The first CI run (PR 8) hung in `tests/vulnshop.rs`, and a fresh local venv hung the same way. With 1.45.3 the three vulnshop tests pass in 1.3 s.
 - **Rejected:**
   - Pin every package with `pip freeze` (a lock file): stops this whole class of break, but it is a bigger change to D-066 and needs Raghav's sign-off. Worth a separate decision.
-  - Upgrade fastapi: no fastapi release fixes this yet that we checked, and a new fastapi can change other things.
+  - Upgrade fastapi: the newest one (0.165.1, 2026-12-03) came out before 1.46.0, so it has no fix, and a new fastapi can change other things.
 - **Learn:** Pinning only your direct packages is not a full pin. A package you never named can change under you on any day.
