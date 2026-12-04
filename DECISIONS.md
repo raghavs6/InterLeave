@@ -987,3 +987,15 @@ Rules (also in `AGENTS.md`, section 2):
   - Pin every package with `pip freeze` (a lock file): stops this whole class of break, but it is a bigger change to D-066 and needs Raghav's sign-off. Worth a separate decision.
   - Upgrade fastapi: the newest one (0.165.1, 2026-12-03) came out before 1.46.0, so it has no fix, and a new fastapi can change other things.
 - **Learn:** Pinning only your direct packages is not a full pin. A package you never named can change under you on any day.
+
+## D-088: vulnshop tests write the app's stderr to a file, and every HTTP call has a timeout
+
+- **Date:** 2026-12-04
+- **Status:** Accepted
+- **Decision:** In `tests/vulnshop.rs`, `start_app` sends uvicorn's stderr to a file in the temp folder (`interleave-vulnshop-<port>.stderr`), not to a pipe. `http()` now fails with a `TimedOut` error after `APP_TIMEOUT` (20 s). When the app does not get ready, the panic shows the last `/health` answer and the stderr file.
+- **Why:** The CI hang of PR 8 (D-087) had a second cause in the test itself. The test piped the app's stderr but read it only after the app exited. A pipe holds about 64 KB. The broken app printed one traceback per failed request, the readiness loop sent a request every 100 ms, so the pipe filled, and the app's main thread blocked on its next write (checked: `wchan` = `anon_pipe_write`). The test then waited forever in `read_to_end`. A file never fills up, so the app never blocks. The timeout is a second guard: AGENTS.md says a test must never hang, and the comment on `APP_TIMEOUT` already said it bounds one HTTP request, but the code did not do it. Checked: with `opentelemetry-api` 1.46.0, all three vulnshop tests now fail in 20 s and print the `TypeError`; with the pin they pass in 1.5 s.
+- **Rejected:**
+  - Read the pipe in a background task into a shared buffer: also works, but needs a task with an owner and a buffer passed to every caller. A file is less code.
+  - Send stderr to `Stdio::null()`: no block, but we lose the app's error, which is what told us the cause here.
+  - Only the timeout: the test would fail, but with "no answer" instead of the real error, because the app would still be frozen.
+- **Learn:** A pipe to a child process is a small buffer, not a log. If nobody reads it while the child runs, the child freezes when the buffer is full.
