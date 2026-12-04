@@ -113,6 +113,8 @@ async fn fresh_db(db: &str) {
 /// Start vulnshop with uvicorn, with DATABASE_URL pointed at the proxy.
 /// `db` names the database; `None` leaves it to libpq (PGDATABASE, then the user name).
 /// `kill_on_drop` stops it when the test ends, also on a failure.
+/// stderr goes to a file, not a pipe: nobody reads a pipe while the test runs, so
+/// an app that logs a lot (one traceback per failed request) fills it and freezes.
 fn start_app(proxy: SocketAddr, port: u16, db: Option<&str>) -> Child {
     let python = python();
     let app_dir = APP_DIR;
@@ -121,20 +123,40 @@ fn start_app(proxy: SocketAddr, port: u16, db: Option<&str>) -> Child {
         Some(db) => format!("postgresql://{proxy}/{db}"),
         None => format!("postgresql://{proxy}"),
     };
+    let log = std::fs::File::create(stderr_path(port))
+        .unwrap_or_else(|e| panic!("can create the app's stderr file: {e}"));
     Command::new(&python)
         .args(["-m", "uvicorn", "--app-dir", app_dir, "app:app"])
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .env("DATABASE_URL", database_url)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::from(log))
         .kill_on_drop(true)
         .spawn()
         .unwrap_or_else(|e| panic!("could not run {python:?}: {e}"))
 }
 
+/// Where `start_app` writes the app's stderr. The port makes the name unique per test.
+fn stderr_path(port: u16) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("interleave-vulnshop-{port}.stderr"))
+}
+
 /// Send one HTTP/1.1 request and return (status code, body). We write the request
 /// by hand: the tests need only a status and a small JSON body, so no HTTP crate yet.
+/// A request that takes longer than `APP_TIMEOUT` is an error, so a stuck app fails
+/// the test instead of hanging it.
 async fn http(port: u16, method: &str, path: &str) -> std::io::Result<(u16, String)> {
+    tokio::time::timeout(APP_TIMEOUT, http_no_timeout(port, method, path))
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("{method} {path}: no answer within {APP_TIMEOUT:?}"),
+            ))
+        })
+}
+
+async fn http_no_timeout(port: u16, method: &str, path: &str) -> std::io::Result<(u16, String)> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -158,18 +180,19 @@ async fn wait_until_ready(app: Child, port: u16) -> Child {
     let mut app = app;
     let start = tokio::time::Instant::now();
     loop {
-        if let Ok((200, _)) = http(port, "GET", "/health").await {
+        let last = http(port, "GET", "/health").await;
+        if let Ok((200, _)) = last {
             return app;
         }
         let exited = app.try_wait().expect("can poll the child").is_some();
         if exited || start.elapsed() > APP_TIMEOUT {
             app.start_kill().ok();
-            let out = app.wait_with_output().await.expect("can collect output");
+            app.wait().await.ok();
+            let stderr = std::fs::read_to_string(stderr_path(port)).unwrap_or_default();
             panic!(
-                "vulnshop did not start (exited: {exited}). Install its packages with \
-                 `pip install -r examples/vulnshop/requirements.txt`, or set INTERLEAVE_PYTHON.\n\
-                 stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
+                "vulnshop did not start (exited: {exited}, last /health: {last:?}). Install its \
+                 packages with `pip install -r examples/vulnshop/requirements.txt`, or set \
+                 INTERLEAVE_PYTHON.\nstderr: {stderr}"
             );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
