@@ -961,17 +961,21 @@ Rules (also in `AGENTS.md`, section 2):
   - Use the code-review extension's prompt as is: generic, and not pinned.
 - **Learn:** An AI reviewer is only as good as its instructions. Tell it what a bug looks like in this project, and what to ignore.
 
-## D-086: The review command is named /interleave-review, not /gemini-review
+## D-086: Make the reviewer run: rename its command, and allow its GitHub tools by name
 
 - **Date:** 2026-12-04
 - **Status:** Accepted
-- **Decision:** Rename `.gemini/commands/gemini-review.toml` to `.gemini/commands/interleave-review.toml`. The workflow calls it with `prompt: /interleave-review`. Nothing else changes: the reviewer still has no shell tool, and the PR values still come from `.gemini/context.json` through `@{...}`.
-- **Why:** The first review run failed with `Blocked command: "echo $REPOSITORY". Reason: Blocked by policy.` Our command file has no `echo`. The cause: the Action has a step "Install Custom Commands" that copies its own command files into `.gemini/commands/`, after checkout and before the CLI runs. Its `gemini-review.toml` has the same name as ours, so it replaced ours. Google's file reads the PR values with `!{echo $REPOSITORY}`, which runs a shell command. Our settings give the CLI no shell tool (D-084), so the CLI blocked the command and stopped with exit code 1. The copy uses `cp`, which only replaces files with the same name, so a name the Action does not ship keeps our file safe.
+- **Decision:** Two changes to the reviewer from D-084 and D-085. (1) Rename `.gemini/commands/gemini-review.toml` to `.gemini/commands/interleave-review.toml`; the workflow calls it with `prompt: /interleave-review`. (2) Add the three GitHub MCP tools to `tools.core` by their full names: `mcp_github_pull_request_read`, `mcp_github_pull_request_review_write`, `mcp_github_add_comment_to_pending_review`. Also, the repository variable `GEMINI_DEBUG=true` now turns on the CLI debug log (off by default). The reviewer still has no shell tool.
+- **Why:**
+  - Problem 1. The first run failed with `Blocked command: "echo $REPOSITORY". Reason: Blocked by policy.` Our command file has no `echo`. The Action has a step "Install Custom Commands" that copies its own command files into `.gemini/commands/` before the CLI starts. Its `gemini-review.toml` has the same name as ours, so it replaced ours. Google's file reads the PR values with `!{echo $REPOSITORY}`, a shell command, and our settings give no shell, so the CLI stopped. `cp` only replaces files with the same name, so a name the Action does not ship keeps our file.
+  - Problem 2. With the rename, the CLI ran our prompt, but the model never called `pull_request_read`. It read random files until it hit the 25-turn limit. A debug run showed it never got the GitHub tools. In Gemini CLI 0.72, `tools.core` is not only a list of built-in tools: the CLI turns it into policy rules "allow these" plus "deny every other tool" (`packages/core/src/policy/config.js`). That deny rule has a higher priority than the rule for a configured MCP server, so it hid the three GitHub tools from the model. Naming them in the list allows them.
 - **Rejected:**
-  - Allow `echo` in the tool settings: it gives the reviewer a shell, which D-084 removed on purpose, and we would run Google's generic prompt, not ours.
-  - Put our prompt text inline in the workflow `prompt:` field: it works, but a long prompt in YAML is hard to read and review. One rename is a smaller change.
-  - Google's current example (the `code-review` extension and `/pr-code-review`): it loads from the extension's `main` branch on every run, so it is not pinned (D-085).
-- **Learn:** A tool can write into your repo folder before it runs. When your file "does not run", check if something else replaced it. The job log showed a command that was not in our file, and that was the clue.
+  - Allow `echo` (or the shell) in the tool settings: gives the reviewer a shell, which D-084 removed on purpose.
+  - Put our prompt inline in the workflow `prompt:` field: works, but a long prompt in YAML is hard to read. One rename is smaller.
+  - Remove `tools.core`: then the model gets every built-in tool, shell and file writes too (D-084 again).
+  - `trust: true` on the MCP server: its rule priority is below the core-list deny rule, so it would not help.
+  - Raise `maxSessionTurns`: the model was lost, not slow. More turns only cost more.
+- **Learn:** Two lessons. A tool can write into your repo folder before it runs: when your file "does not run", check if something replaced it. And an "allowlist" can mean more than its name says. Read the code that applies it, and turn on debug logs before you guess.
 
 ## D-087: Pin opentelemetry-api, a package fastapi pulls in, to 1.45.3
 
