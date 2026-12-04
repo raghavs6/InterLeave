@@ -68,7 +68,7 @@ jobs:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
           gemini_model: ${{ vars.GEMINI_MODEL }}
           # Repository variable GEMINI_DEBUG=true streams the model's turns into the job log, to see why a run failed.
-          gemini_debug: ${{ fromJSON(vars.GEMINI_DEBUG || false) }}
+          gemini_debug: true # TEMP: one debug run, revert next commit
           github_pr_number: ${{ github.event.pull_request.number || github.event.issue.number }}
           workflow_name: gemini-review
           # Not "/gemini-review": the Action overwrites .gemini/commands/gemini-review.toml with its own copy,
