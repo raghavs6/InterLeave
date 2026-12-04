@@ -1,4 +1,5 @@
-# The review procedure for .github/workflows/gemini-review.yml (run as "/gemini-review").
+# The review procedure for .github/workflows/gemini-review.yml (run as "/interleave-review").
+# The name must not be "gemini-review": the Action copies its own gemini-review.toml over that file (D-086).
 # Based on Google's example in google-github-actions/run-gemini-cli (examples/workflows/pr-review).
 # What to look for in THIS repo lives in GEMINI.md at the repo root, which Gemini CLI loads by itself.
 description = "Reviews an InterLeave pull request for bugs"

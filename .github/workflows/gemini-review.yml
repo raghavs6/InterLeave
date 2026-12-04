@@ -1,5 +1,5 @@
 # Gemini PR reviewer. It reads the PR diff and posts a review with inline comments.
-# It never approves and never requests changes: it only comments (see .gemini/commands/gemini-review.toml).
+# It never approves and never requests changes: it only comments (see .gemini/commands/interleave-review.toml).
 #
 # When it runs:
 #   - a non-draft PR opens, or a draft PR is marked "Ready for review";
@@ -68,7 +68,9 @@ jobs:
           gemini_model: ${{ vars.GEMINI_MODEL }}
           github_pr_number: ${{ github.event.pull_request.number || github.event.issue.number }}
           workflow_name: gemini-review
-          prompt: /gemini-review
+          # Not "/gemini-review": the Action overwrites .gemini/commands/gemini-review.toml with its own copy,
+          # which runs shell commands that our settings block (D-086).
+          prompt: /interleave-review
           settings: |-
             {
               "model": { "maxSessionTurns": 25 },
