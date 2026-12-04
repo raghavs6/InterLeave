@@ -953,10 +953,22 @@ Rules (also in `AGENTS.md`, section 2):
 ## D-085: Review rules live in GEMINI.md, the review steps in our own command file
 
 - **Date:** 2026-12-04
-- **Status:** Accepted
+- **Status:** Accepted (command file renamed by D-086)
 - **Decision:** `GEMINI.md` (repo root, loaded by Gemini CLI by itself) lists what to look for in InterLeave: `unwrap` and unchecked lengths on network bytes, split TCP reads, locks across `.await`, tasks with no stop, waits with no timeout, gate rules, swallowed errors, test rules, and project rules. It also says what not to comment on (format, lint, style). `.gemini/commands/gemini-review.toml` holds the review steps and comment format, based on Google's example, and the workflow calls it as `/gemini-review`.
 - **Why:** Generic reviewers comment on style and miss the bugs that matter for a protocol proxy. A short, specific list points the model at them. Fewer, surer comments are worth more than many guesses. Keeping the steps in our repo pins them: Google's code-review extension loads from its `main` branch on every run and could change.
 - **Rejected:**
   - Import all of `AGENTS.md`: most of it is about how we work (explain, then build), which would confuse a reviewer.
   - Use the code-review extension's prompt as is: generic, and not pinned.
 - **Learn:** An AI reviewer is only as good as its instructions. Tell it what a bug looks like in this project, and what to ignore.
+
+## D-086: The review command is named /interleave-review, not /gemini-review
+
+- **Date:** 2026-12-04
+- **Status:** Accepted
+- **Decision:** Rename `.gemini/commands/gemini-review.toml` to `.gemini/commands/interleave-review.toml`. The workflow calls it with `prompt: /interleave-review`. Nothing else changes: the reviewer still has no shell tool, and the PR values still come from `.gemini/context.json` through `@{...}`.
+- **Why:** The first review run failed with `Blocked command: "echo $REPOSITORY". Reason: Blocked by policy.` Our command file has no `echo`. The cause: the Action has a step "Install Custom Commands" that copies its own command files into `.gemini/commands/`, after checkout and before the CLI runs. Its `gemini-review.toml` has the same name as ours, so it replaced ours. Google's file reads the PR values with `!{echo $REPOSITORY}`, which runs a shell command. Our settings give the CLI no shell tool (D-084), so the CLI blocked the command and stopped with exit code 1. The copy uses `cp`, which only replaces files with the same name, so a name the Action does not ship keeps our file safe.
+- **Rejected:**
+  - Allow `echo` in the tool settings: it gives the reviewer a shell, which D-084 removed on purpose, and we would run Google's generic prompt, not ours.
+  - Put our prompt text inline in the workflow `prompt:` field: it works, but a long prompt in YAML is hard to read and review. One rename is a smaller change.
+  - Google's current example (the `code-review` extension and `/pr-code-review`): it loads from the extension's `main` branch on every run, so it is not pinned (D-085).
+- **Learn:** A tool can write into your repo folder before it runs. When your file "does not run", check if something else replaced it. The job log showed a command that was not in our file, and that was the clue.
