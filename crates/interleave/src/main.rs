@@ -14,6 +14,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run_record(args: RecordArgs) -> Result<(), Box<dyn std::error::Error>> {
     // Bind first, so a busy port fails before anything runs.
     let http = interleave::bind(args.http_listen).await?;
+    // Write the empty scenario here too, so a bad path stops the program at
+    // start instead of failing inside the HTTP task.
+    let config = interleave::HttpConfig {
+        app: args.app,
+        max_body: args.max_body,
+        scenario: args.scenario,
+    };
+    interleave::Scenario::new(config.app.to_string())
+        .save(&config.scenario)
+        .await?;
     // One signal must stop both halves. A watch channel lets many tasks wait
     // for one change: the HTTP half waits on a receiver, and `run_proxy`'s
     // signal future sends the change when it fires.
@@ -22,30 +32,58 @@ async fn run_record(args: RecordArgs) -> Result<(), Box<dyn std::error::Error>> 
         // An error means the sender is gone, which also means "stop".
         let _ = stop_rx.changed().await;
     };
+    // The number both halves share: the request at the app now (D-076).
+    let current = interleave::CurrentRequest::default();
+    let scenario_path = config.scenario.clone();
     let http_task = tokio::spawn(interleave::serve_http(
         http,
-        args.app,
-        args.max_body,
+        config,
+        current.clone(),
         http_stopped,
     ));
-    let result = run_proxy_until(args.sql, move || {
+    let written = run_proxy_until(args.sql, current, move || {
         let _ = stop_tx.send(());
     })
     .await;
-    http_task.await??;
-    result
+    let recorded = http_task.await??;
+    let written = written?;
+    eprintln!(
+        "interleave: wrote {} requests to {}",
+        recorded.requests,
+        scenario_path.display()
+    );
+    if written.untagged > 0 {
+        // C1 (D-091): kept in the trace with "request": null, and counted here.
+        eprintln!(
+            "interleave: {} of {} statements came while no request was at the app \
+             (\"request\": null in the trace)",
+            written.untagged, written.lines
+        );
+    }
+    if recorded.has_login_headers {
+        eprintln!(
+            "interleave: {} holds Authorization or Cookie headers as sent; \
+             do not commit it if they are real logins (D-092)",
+            scenario_path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Run the SQL proxy until SIGINT or SIGTERM, then flush the trace.
 async fn run_proxy(args: ProxyArgs) -> Result<(), Box<dyn std::error::Error>> {
-    run_proxy_until(args, || {}).await
+    // Nobody sets the request number here, so every line gets "request": null.
+    run_proxy_until(args, interleave::CurrentRequest::default(), || {}).await?;
+    Ok(())
 }
 
-/// Like `run_proxy`, and call `on_stop` when the signal comes.
+/// Like `run_proxy`, with statements tagged from `current`; calls `on_stop`
+/// when the signal comes and returns what the trace writer wrote.
 async fn run_proxy_until(
     args: ProxyArgs,
+    current: interleave::CurrentRequest,
     on_stop: impl FnOnce(),
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<interleave::Written, Box<dyn std::error::Error>> {
     // Set up the signal handlers first, so a signal that comes during
     // startup is not missed (D-062).
     let signal = shutdown_signal()?;
@@ -65,16 +103,26 @@ async fn run_proxy_until(
         }
     });
     let startup = args.startup_timeout;
-    interleave::serve(listener, args.upstream, startup, trace, errors, shutdown).await?;
+    interleave::serve(
+        listener,
+        args.upstream,
+        startup,
+        trace,
+        current,
+        errors,
+        shutdown,
+    )
+    .await?;
     // `serve` has ended every connection and dropped its trace senders, and
     // it took the last one. So the writer now writes what is queued,
     // flushes, and ends (D-060).
-    let lines = writer.await??;
+    let written = writer.await??;
     eprintln!(
-        "interleave: stopped; wrote {lines} trace lines to {}",
+        "interleave: stopped; wrote {} trace lines to {}",
+        written.lines,
         args.trace.display()
     );
-    Ok(())
+    Ok(written)
 }
 
 /// A future that finishes on Ctrl-C (SIGINT) or, on Unix, SIGTERM (what

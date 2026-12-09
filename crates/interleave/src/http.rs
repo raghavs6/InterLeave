@@ -1,22 +1,27 @@
-//! Record mode's HTTP proxy: the front half of `interleave record` (D-078, D-079).
+//! Record mode's HTTP proxy: the front half of `interleave record` (D-078 to D-080).
 //!
 //! ```text
-//! driver ──HTTP──> serve_http ──(1 at a time)──> app
-//!                    │ read whole body (limit), then wait for the turn,
-//!                    │ forward, read whole answer, give back the turn
+//! driver ──HTTP──> serve_http ──(1 at a time)──> app ──SQL──> SQL proxy
+//!                    │ sets `current` = request id ───────────> tags each statement
+//!                    └ rewrites scenario.yaml after each answer
 //! ```
 //!
-//! Each request is handled in four parts:
+//! Each request is handled in five parts:
 //! 1. Read the whole request body, up to `max_body` bytes. Too big: 413.
 //! 2. Wait for the turn. Only one request is at the app at a time (D-080).
-//! 3. Forward the request to the app and read its whole answer. App down: 502.
-//! 4. Give back the turn, then send the answer to the driver.
+//! 3. Give it the next id and set `current` to it (D-076).
+//! 4. Forward the request to the app and read its whole answer. App down: 502.
+//!    Set `current` back to 0. If the app answered, add the request to the
+//!    scenario and rewrite the file (D-095).
+//! 5. Give back the turn, then send the answer to the driver.
 
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -31,38 +36,95 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
+use crate::scenario::{self, Scenario};
+use crate::trace::CurrentRequest;
+
 /// The client that talks to the app. It keeps connections to the app open
 /// between requests (keep-alive).
 type AppClient = Client<HttpConnector, Full<Bytes>>;
 
-/// What every request handler shares.
-struct Shared {
-    app: SocketAddr,
-    max_body: usize,
-    client: AppClient,
-    /// The "one at a time" turn. A request holds the lock while it is at the
-    /// app (D-080). tokio's Mutex, because the lock is held across `.await`.
-    turn: Mutex<()>,
+/// Settings for the HTTP half (from `interleave record`'s flags).
+#[derive(Debug, Clone)]
+pub struct HttpConfig {
+    /// The app's HTTP address.
+    pub app: SocketAddr,
+    /// Largest request body, in bytes (D-079).
+    pub max_body: usize,
+    /// Where `scenario.yaml` goes. Replaced at start, rewritten after each request.
+    pub scenario: PathBuf,
 }
 
-/// Accept driver connections on `listener` and forward each request to the app
-/// at `app`, one request at a time. Runs until `shutdown` finishes, then closes
-/// every open connection, like `serve` does for SQL (D-060).
+/// What `serve_http` reports when it stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Recorded {
+    /// Requests written to the scenario.
+    pub requests: usize,
+    /// True if any of them has an `Authorization` or `Cookie` header (D-092).
+    pub has_login_headers: bool,
+}
+
+/// What the turn guards: the only state that changes per request.
+struct Recording {
+    next_id: u64,
+    scenario: Scenario,
+}
+
+/// What every request handler shares.
+struct Shared {
+    config: HttpConfig,
+    client: AppClient,
+    current: CurrentRequest,
+    /// The "one at a time" turn. A request holds the lock while it is at the
+    /// app (D-080). tokio's Mutex, because the lock is held across `.await`.
+    /// It also guards the recording, so ids and file writes stay in order.
+    turn: Mutex<Recording>,
+}
+
+/// Sets `current` to a request id, and back to 0 when dropped. Dropping
+/// happens on every path, also when the driver hangs up and the task is
+/// cancelled, so a stale id never tags later SQL.
+struct Serving<'a>(&'a CurrentRequest);
+
+impl<'a> Serving<'a> {
+    fn start(current: &'a CurrentRequest, id: u64) -> Self {
+        current.store(id, Ordering::SeqCst);
+        Serving(current)
+    }
+}
+
+impl Drop for Serving<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Accept driver connections on `listener` and forward each request to the app,
+/// one request at a time, setting `current` while each one is at the app.
+/// Writes an empty scenario first, so a bad path fails at start. Runs until
+/// `shutdown` finishes, then closes every open connection, like `serve` does
+/// for SQL (D-060).
 pub async fn serve_http(
     listener: TcpListener,
-    app: SocketAddr,
-    max_body: usize,
+    config: HttpConfig,
+    current: CurrentRequest,
     shutdown: impl Future<Output = ()>,
-) -> io::Result<()> {
+) -> io::Result<Recorded> {
+    let empty = Scenario::new(config.app.to_string());
+    empty.save(&config.scenario).await?;
     eprintln!(
-        "interleave: HTTP listening on {}, app {app}",
-        listener.local_addr()?
+        "interleave: HTTP listening on {}, app {}, scenario {}",
+        listener.local_addr()?,
+        config.app,
+        config.scenario.display()
     );
     let shared = Arc::new(Shared {
-        app,
-        max_body,
+        config,
         client: Client::builder(TokioExecutor::new()).build_http(),
-        turn: Mutex::new(()),
+        current,
+        turn: Mutex::new(Recording {
+            next_id: 1,
+            scenario: empty,
+        }),
     });
     let mut tasks = JoinSet::new();
     tokio::pin!(shutdown);
@@ -98,7 +160,17 @@ pub async fn serve_http(
     drop(listener);
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
-    Ok(())
+    // Every task has ended, so nothing holds the turn now.
+    let recording = shared.turn.lock().await;
+    let requests = &recording.scenario.requests;
+    Ok(Recorded {
+        requests: requests.len(),
+        has_login_headers: requests.iter().any(|r| {
+            r.headers
+                .iter()
+                .any(|(name, _)| name == "authorization" || name == "cookie")
+        }),
+    })
 }
 
 /// Handle one request. It never fails: every problem becomes an HTTP error
@@ -110,12 +182,12 @@ async fn handle(
     let (mut parts, body) = request.into_parts();
 
     // 1. Read the whole body, but never more than `max_body` bytes (D-079).
-    let body = match Limited::new(body, shared.max_body).collect().await {
+    let body = match Limited::new(body, shared.config.max_body).collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(e) if e.is::<http_body_util::LengthLimitError>() => {
             let text = format!(
                 "interleave: request body is over {} bytes\n",
-                shared.max_body
+                shared.config.max_body
             );
             return Ok(plain(StatusCode::PAYLOAD_TOO_LARGE, text));
         }
@@ -133,7 +205,7 @@ async fn handle(
         .path_and_query()
         .map_or("/", |p| p.as_str())
         .to_owned();
-    parts.uri = match Uri::try_from(format!("http://{}{path}", shared.app)) {
+    parts.uri = match Uri::try_from(format!("http://{}{path}", shared.config.app)) {
         Ok(uri) => uri,
         Err(e) => return Ok(plain(StatusCode::BAD_REQUEST, format!("interleave: {e}\n"))),
     };
@@ -141,19 +213,50 @@ async fn handle(
     // The body is now one piece of known size, so the old length or chunked
     // framing no longer applies. hyper writes a new Content-Length.
     parts.headers.remove(header::CONTENT_LENGTH);
+    // What goes in the scenario: the request as the app gets it.
+    let mut entry = scenario::Request {
+        id: 0,
+        method: parts.method.to_string(),
+        path,
+        headers: parts
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+                (name.as_str().to_owned(), value)
+            })
+            .collect(),
+        body: String::new(),
+        body_hex: false,
+        status: 0,
+    };
+    entry.set_body(&body);
     let request = Request::from_parts(parts, Full::new(body));
 
     // 2. Wait for the turn. The guard gives it back when it is dropped, also
     // if this task is cancelled (the driver hung up), so the turn is never lost.
-    let turn = shared.turn.lock().await;
+    let mut turn = shared.turn.lock().await;
 
-    // 3. Forward and read the whole answer, so all the app's work for this
+    // 3. Name the request. Its SQL is tagged with this id from now on.
+    entry.id = turn.next_id;
+    turn.next_id += 1;
+    let serving = Serving::start(&shared.current, entry.id);
+
+    // 4. Forward and read the whole answer, so all the app's work for this
     // request is done before the next request goes in.
     let answer = match shared.client.request(request).await {
         Ok(response) => {
             let (mut parts, body) = response.into_parts();
             match body.collect().await {
                 Ok(collected) => {
+                    entry.status = parts.status.as_u16();
+                    turn.scenario.requests.push(entry);
+                    // A failed write must not fail the request: the app has
+                    // already done its work. Say so, and try again next time.
+                    let path = &shared.config.scenario;
+                    if let Err(e) = turn.scenario.save(path).await {
+                        eprintln!("interleave: could not write {}: {e}", path.display());
+                    }
                     remove_hop_by_hop(&mut parts.headers);
                     parts.headers.remove(header::CONTENT_LENGTH);
                     Response::from_parts(parts, Full::new(collected.to_bytes()))
@@ -168,12 +271,16 @@ async fn handle(
             StatusCode::BAD_GATEWAY,
             format!(
                 "interleave: could not reach the app at {}: {e}\n",
-                shared.app
+                shared.config.app
             ),
         ),
     };
 
-    // 4. Give back the turn before the answer goes to the driver.
+    // 5. Clear `current`, then give back the turn, in that order: the other way
+    // round, the next request could set its id and this guard would wipe it.
+    // (On cancellation, locals drop in reverse order of creation: also
+    // `serving` first.) Then the answer goes to the driver.
+    drop(serving);
     drop(turn);
     Ok(answer)
 }

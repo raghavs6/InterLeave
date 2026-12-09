@@ -1092,3 +1092,87 @@ Rules (also in `AGENTS.md`):
   - Put the workflow in a skill instead of `AGENTS.md` and the project instructions: a skill loads only when invoked, but this rhythm applies to every phase, so it belongs in the always-loaded files.
   - Install pstack: Raghav wanted its ideas, not the plugin.
 - **Learn:** Put the human where their judgment changes the outcome (the design choices), not at every checkpoint. A rule with its reason survives cases it did not foresee.
+
+## D-090: Each request's SQL lives only in `trace.jsonl`, tagged with a `request` field
+
+- **Date:** 2026-12-09
+- **Status:** Accepted
+- **Decision:** Every trace line now has `"request"`: the id of the record-mode request that held the turn when the statement was forwarded, or `null`. Under `interleave proxy` it is always `null`. `scenario.yaml` lists only the requests (id, method, path, headers, body, status) and the invariants. Phase 4 joins the two files by id. Raghav chose this on 2026-12-09 (B1).
+- **Why:** One copy of the SQL, so the files cannot disagree, and `record` and `proxy` write the same trace format. The tag is read from the shared number (D-076) just before the statement is forwarded, so a line that reaches the writer late still has the right id.
+- **Rejected:**
+  - SQL in both files: easy to read, but two copies drift when someone edits the YAML.
+  - One combined file with no trace: `record` and `proxy` would write different formats.
+- **Learn:** Join on an id instead of copying data. One source of truth per fact.
+
+## D-091: SQL that comes while no request is at the app is kept with `"request": null`, counted, and reported
+
+- **Date:** 2026-12-09
+- **Status:** Accepted
+- **Decision:** The trace writer counts lines with no request. At the end, `interleave record` prints "N of M statements came while no request was at the app". Nothing is dropped and nothing is guessed. Raghav chose this on 2026-12-09 (C1).
+- **Why:** Late SQL (a pool's `ROLLBACK`, a background job) is real, but its owner is unknown. Giving it to the last request could invent a read/write pattern that request never did. A quiet-time wait slows every request and still guesses. Checked: vulnshop's 10 requests produced 0 untagged statements.
+- **Rejected:**
+  - Give it to the last request: wrong for background jobs.
+  - Wait for a quiet time after each answer: slower, and still a guess.
+- **Learn:** When you cannot know, record "unknown" and say how often it happened. Do not guess silently.
+
+## D-092: Login headers go in the scenario as sent, with a warning
+
+- **Date:** 2026-12-09
+- **Status:** Accepted
+- **Decision:** `Authorization` and `Cookie` headers are written to `scenario.yaml` unchanged. If any request has one, `record` prints at the end that the file holds login headers and should not be committed if they are real. Phase 8 (login reuse) revisits this. Raghav chose this on 2026-12-09 (G1).
+- **Why:** Replay needs them now, and record mode runs against test logins. Hiding them would break replay of logged-in requests until phase 8.
+- **Rejected:**
+  - Hide them now: safe to commit, but replay breaks.
+  - A `--hide-secrets` flag: nobody needs it yet.
+- **Learn:** A loud warning is a fine stopgap when the real fix belongs to a later phase.
+
+## D-093: scenario.yaml uses the `yaml_serde` crate
+
+- **Date:** 2026-12-09
+- **Status:** Accepted
+- **Decision:** Add `yaml_serde` 0.10 (the YAML organization's fork of `serde_yaml`, repository `github.com/yaml/yaml-serde`). Tokio gains its `fs` feature for the async file write. Raghav chose the crate on 2026-12-09 (E1).
+- **Why:** D-010 chose YAML because people read and edit it in PRs. `serde_yaml` is marked deprecated (crates.io `0.9.34+deprecated`). `yaml_serde` has the same API and the most official home. It needs Rust 1.82; we use 1.97. Tokio's `fs` feature runs file writes on its blocking pool, so the HTTP task never blocks a runtime thread.
+- **Rejected:**
+  - `serde_yaml_ng`: same API, one maintainer.
+  - The deprecated `serde_yaml`: no fixes, ever.
+  - JSON: no new crate, but no comments, and D-010 chose YAML.
+- **Learn:** Check a crate's status before you add it. A famous name can be a dead crate.
+
+## D-094: A body that is not UTF-8 is stored as hex, with `body_hex: true`
+
+- **Date:** 2026-12-09
+- **Status:** Accepted
+- **Decision:** `body` holds the text of a UTF-8 body. Otherwise it holds lowercase hex and `body_hex` is `true` (the field is left out when false). Found while building; the plan said base64.
+- **Why:** YAML text cannot hold arbitrary bytes. Base64 is shorter but needs a new crate or a hand-written codec of about 40 lines. Hex is two short functions, and non-UTF-8 API bodies are rare.
+- **Rejected:**
+  - Base64: shorter files, but a new crate for a rare case.
+  - A list of byte numbers: valid YAML, but long and unreadable.
+- **Learn:** For a rare case, pick the format with the least code, and keep a flag so it can change later.
+
+## D-095: Rewrite scenario.yaml after each answered request, through a temp file and a rename
+
+- **Date:** 2026-12-09
+- **Status:** Accepted
+- **Decision:** `serve_http` writes an empty scenario at start (a bad path fails at once). After each request the app answered, it appends the entry and rewrites the whole file: write `scenario.yaml.tmp`, then rename it over `scenario.yaml`. This runs while the request still holds the turn, so ids and writes stay in order. A failed write prints an error and the request still succeeds. Raghav chose this on 2026-12-09 (H2).
+- **Why:** Test runners often kill hard on timeout; this loses at most one request. A rename replaces the file in one step, so a reader never sees half a file. Measured one rewrite: 0.23 ms at 100 requests, 0.35 ms at 1,000, 2.3 ms at 10,000 (2.4 MB). The cost grows with the file, but for suites up to a few thousand requests it is under 1 ms, small next to the app's own time. Only record mode writes the file; the attack phases only read it.
+- **Rejected:**
+  - Write once at shutdown (H1): simplest, but a hard kill loses everything.
+  - A background writer that batches every 200 ms (H4): scales to any size, but adds a task, a channel and a timer. Raghav preferred the simpler design; switch if a real suite passes about 10,000 requests.
+  - Append each entry (H3): a YAML list is awkward to append to, and a crash mid-write breaks the file.
+- **Learn:** Pick the simple design when the measured cost is small at the sizes you expect, and write down the size where it stops being true.
+
+## D-096: Record-mode details found while building
+
+- **Date:** 2026-12-09
+- **Status:** Accepted
+- **Decision:**
+  - A small guard, `Serving`, sets the shared number to the request's id and back to 0 when it is dropped. It is dropped before the turn is given back. On cancellation Rust drops locals in reverse order of creation, which is also guard first, then turn.
+  - Ids are given when a request takes the turn. A request the app never answered (502, or a driver that hung up) uses an id but is not written to the scenario, so ids can have gaps. Its SQL, if any, still carries its id in the trace.
+  - A 413 request never takes the turn, so it uses no id.
+  - The scenario's headers are the ones the app got: hop-by-hop headers and `Content-Length` removed (D-080).
+  - `serve` and `relay` take the shared number as a parameter (`CurrentRequest`, an `Arc<AtomicU64>`); `proxy` passes one that stays 0.
+- **Why:** If the turn were given back first, the next request could set its id and then this guard would reset it to 0, so the next request's SQL would be untagged. A guard covers every exit path, including cancellation, with no line of code to forget. Gaps in ids are harmless and keep the code simple. Checked: with the guard's reset removed, two tests failed; with the tag always `None`, the vulnshop record test failed.
+- **Rejected:**
+  - Reset the number by hand on each return path: easy to miss one, and cancellation has no return path.
+  - Renumber ids so they have no gaps: then trace ids and scenario ids would not match.
+- **Learn:** When two guards protect related state, the order they are released in is part of the design. Write it down.
