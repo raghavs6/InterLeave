@@ -10,7 +10,7 @@ InterLeave is a Rust proxy between a web app and Postgres. It records each SQL s
 
 Raghav, a CS student. He knows distributed systems, Go, Postgres and protocol reasoning well (TLA+ work on HBase and CORFU). He is new to Rust, async Rust (Tokio, `Send`, lifetimes across `.await`), the Postgres wire protocol, and benchmarking. He builds this to learn, so explain Rust, tooling and protocol details more than general concurrency.
 
-Write for him in plain English: short sentences, active voice, a term defined once when it first appears, a small example (the default is two requests redeeming coupon `SAVE10`), and a diagram when more than two parts move.
+Write for him in plain English: short sentences, active voice, a term defined once when it first appears, a small example (the default is two requests redeeming coupon `SAVE10`), and a diagram when more than two parts move. Diagrams are real images (PNG or SVG, rendered and checked by eye), saved next to the doc and linked from it, never ASCII art. *Why:* ASCII diagrams are hard to read (D-100).
 
 ## How a phase runs
 
