@@ -32,8 +32,8 @@ The full proposal, with every option we weighed, and the teaching brief are in t
 1. pg_query in; parse one statement      -> verify: unit tests on vulnshop SQL, CTEs, schemas, quotes,
                                                      locks, every isolation spelling, bad SQL      DONE
 2. group, match, hold point, merge       -> verify: unit tests on hand-written traces                DONE
-3. `interleave analyze`, candidates.json -> verify: CLI tests; a bad trace line names its line number
+3. `interleave analyze`, candidates.json -> verify: CLI tests; a bad trace line names its line number  DONE
 4. End to end on vulnshop                -> verify: record vulnshop, analyze, compare with the
-                                                     expected table (4 bugs found, transfer_safe not)
+                                                     expected table (4 bugs found, transfer_safe not)  DONE
 5. Attack the diff, PR, teaching brief
 ```
