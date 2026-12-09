@@ -29,4 +29,18 @@ curl localhost:8000/health    # {"ok":true}; trace.jsonl shows BEGIN, SELECT 1, 
 - `reset.py`: build the template, or make a fresh database from it. `reset_data()` resets in place while the app runs.
 - `by_hand.py coupon|stock|transfer|oncall`: two sessions run the bad order one statement at a time, through the proxy. Proves each bug.
 - `race.py`: the ungated baseline. Two requests at once, 200 runs x 5, invariant check after each run. `--jitter-ms N` spreads the start.
+- `record_demo.py`: sends one request per endpoint to `interleave record` (phase 3).
+
+## Record a scenario (phase 3)
+
+```sh
+python reset.py --template        # start from the seed state
+cargo run -p interleave -- record --listen 127.0.0.1:6432 --upstream 127.0.0.1:5432 \
+    --app 127.0.0.1:8000 --http-listen 127.0.0.1:8080
+DATABASE_URL=postgresql://postgres@127.0.0.1:6432/vulnshop uvicorn app:app --port 8000
+python record_demo.py --url http://127.0.0.1:8080
+# Ctrl-C the recorder: scenario.yaml has 8 requests, trace.jsonl has 40 lines, each tagged
+```
+
+`scenario.example.yaml` is that recording, with the invariants from `race.py` added by hand.
 
