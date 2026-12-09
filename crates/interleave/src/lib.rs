@@ -16,16 +16,25 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 mod analyze;
+mod attack;
 mod decode;
 mod frame;
+mod gate;
 mod http;
+mod locks;
 mod scenario;
 mod startup;
 mod trace;
 mod track;
 
-pub use analyze::{Candidates, analyze, analyze_files, load_trace, summary};
+pub use analyze::{
+    Candidate, Candidates, analyze, analyze_files, load_candidates, load_trace, summary,
+};
+pub use attack::run as run_attack;
+pub use attack::{AttackConfig, PairResult, summary as attack_summary, wait_for_app};
+pub use gate::{BackendPid, Gate, HoldPoint, Outcome, Release};
 pub use http::{HttpConfig, Recorded, serve_http};
+pub use locks::Monitor;
 pub use scenario::{Request as ScenarioRequest, Scenario};
 pub use trace::{
     CurrentRequest, Event, TraceReceiver, TraceSender, Written, channel as trace_channel,
@@ -54,6 +63,72 @@ pub enum Command {
     /// Read a recorded trace and scenario; list each request that reads a
     /// table and later writes it (a candidate for the attack). No database.
     Analyze(AnalyzeArgs),
+    /// Send two copies of each candidate's request at once, while the gate
+    /// holds the first copy before its write until the second gets there.
+    Attack(AttackArgs),
+}
+
+/// Flags for `interleave attack` (D-117). The SQL side has the proxy's flags,
+/// except that the trace goes to `attack-trace.jsonl`, so the recording's
+/// `trace.jsonl` is never replaced.
+#[derive(Debug, Args)]
+pub struct AttackArgs {
+    /// Address where the app connects. Keep it on localhost: the proxy has no TLS.
+    #[arg(long, default_value = "127.0.0.1:6432")]
+    pub listen: SocketAddr,
+
+    /// Address of the real Postgres (a test database only, never production).
+    #[arg(long, default_value = "127.0.0.1:5432")]
+    pub upstream: SocketAddr,
+
+    /// File for the statement trace during the attack. Replaced on start.
+    #[arg(long, default_value = "attack-trace.jsonl")]
+    pub trace: PathBuf,
+
+    /// Seconds a new client has to finish the startup phase.
+    #[arg(long, default_value = "60", value_parser = parse_seconds)]
+    pub startup_timeout: Duration,
+
+    /// Address of your app's HTTP server (plain HTTP/1.1, no TLS).
+    #[arg(long, default_value = "127.0.0.1:8000")]
+    pub app: SocketAddr,
+
+    /// The candidates that `interleave analyze` wrote.
+    #[arg(long, default_value = "candidates.json")]
+    pub candidates: PathBuf,
+
+    /// The scenario that `interleave record` wrote (the requests to send).
+    #[arg(long, default_value = "scenario.yaml")]
+    pub scenario: PathBuf,
+
+    /// Attack only candidate N (numbered as `interleave analyze` prints them).
+    #[arg(long)]
+    pub only: Option<usize>,
+
+    /// Start the second copy this many milliseconds after the first (D-073).
+    #[arg(long, default_value = "0")]
+    pub spread_ms: u64,
+
+    /// Seconds the gate holds a copy at most, if nothing else releases it.
+    #[arg(long, default_value = "3", value_parser = parse_seconds)]
+    pub hold_timeout: Duration,
+
+    /// Connection string for the lock watcher's own connection to Postgres
+    /// [default: host and port of --upstream, user postgres, dbname postgres].
+    #[arg(long)]
+    pub monitor: Option<String>,
+
+    /// Milliseconds between two lock checks while a copy is held.
+    #[arg(long, default_value = "10")]
+    pub lock_poll_ms: u64,
+
+    /// Seconds to wait for the app to accept connections before the first pair.
+    #[arg(long, default_value = "30", value_parser = parse_seconds)]
+    pub app_wait: Duration,
+
+    /// Seconds to wait for one answer from the app.
+    #[arg(long, default_value = "30", value_parser = parse_seconds)]
+    pub answer_timeout: Duration,
 }
 
 /// Flags for `interleave analyze` (D-108). The defaults are the files
@@ -154,18 +229,23 @@ pub async fn bind(listen: SocketAddr) -> io::Result<TcpListener> {
 
 /// Accept app connections on `listener` and relay each one to `upstream`.
 /// Every statement run goes to `trace`, tagged with the request in `current`
-/// (record mode; it stays 0 under `proxy`). Every connection that fails goes to `errors`.
+/// (record mode; it stays 0 under `proxy`). Under `attack`, `gate` can hold a
+/// connection (D-111). Every connection that fails goes to `errors`.
 /// A client that does not finish the startup phase within `startup_timeout` is closed.
 ///
 /// Runs until `shutdown` finishes. Then it stops accepting, closes every open
 /// connection, and returns once all connection tasks have ended (D-060). At that
 /// point this function has dropped every clone of `trace` it made.
+// One more argument than clippy's limit of 7. The callers are `main.rs` and
+// the tests, and each passes plain values, so a flat list reads best.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: TcpListener,
     upstream: SocketAddr,
     startup_timeout: Duration,
     trace: TraceSender,
     current: CurrentRequest,
+    gate: Option<Gate>,
     errors: ErrorSender,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
@@ -197,10 +277,16 @@ pub async fn serve(
         let conn = next_conn;
         let trace = trace.clone();
         let current = current.clone();
+        let gate = gate.clone();
         let errors = errors.clone();
         tasks.spawn(async move {
-            if let Err(error) = relay(client, upstream, startup_timeout, conn, trace, current).await
-            {
+            let taps = Taps {
+                conn,
+                trace,
+                current,
+                gate,
+            };
+            if let Err(error) = relay(client, upstream, startup_timeout, taps).await {
                 // If nobody listens for errors (a test that does not care), drop it.
                 let _ = errors.send(ConnError { conn, peer, error });
             }
@@ -218,14 +304,26 @@ pub async fn serve(
 
 /// Handle the startup phase, then open one upstream connection for this client
 /// and forward whole messages both ways until both sides close.
+/// What a connection reports to and asks of the rest of the proxy.
+struct Taps {
+    conn: u64,
+    trace: TraceSender,
+    current: CurrentRequest,
+    gate: Option<Gate>,
+}
+
 async fn relay(
     mut client: TcpStream,
     upstream: SocketAddr,
     startup_timeout: Duration,
-    conn: u64,
-    trace: TraceSender,
-    current: CurrentRequest,
+    taps: Taps,
 ) -> io::Result<()> {
+    let Taps {
+        conn,
+        trace,
+        current,
+        gate,
+    } = taps;
     // Postgres messages are small and each one waits for an answer, so Nagle's
     // algorithm only adds delay. Postgres sets TCP_NODELAY on its side too.
     client.set_nodelay(true)?;
@@ -245,6 +343,9 @@ async fn relay(
     match first {
         FirstMessage::Startup(bytes) => {
             server.write_all(&bytes).await?;
+            // The backend pid, from BackendKeyData: the server loop writes it,
+            // the app loop reads it for the lock watcher (D-115).
+            let pid = BackendPid::default();
             // Two frame loops, one per direction, in this one task (D-037).
             let (client_read, mut client_write) = client.split();
             let (server_read, mut server_write) = server.split();
@@ -257,10 +358,15 @@ async fn relay(
                     conn,
                     trace,
                     current,
+                    gate,
+                    pid: pid.clone(),
                 },
             );
-            let to_client =
-                frame::forward_frames(&mut server_read, &mut client_write, Direction::FromServer);
+            let to_client = frame::forward_frames(
+                &mut server_read,
+                &mut client_write,
+                Direction::FromServer { pid },
+            );
             tokio::pin!(to_server, to_client);
             // How the two directions end (D-057):
             tokio::select! {
@@ -338,6 +444,23 @@ mod tests {
             (args.trace, args.scenario, args.out),
             ("t".into(), "s".into(), "o".into())
         );
+    }
+
+    #[test]
+    fn attack_uses_safe_defaults() {
+        let cli = parse(&["interleave", "attack"]).expect("no flags is valid");
+        let Command::Attack(args) = cli.command else {
+            panic!("expected the attack command");
+        };
+        // Never the recording's trace.jsonl.
+        assert_eq!(args.trace, PathBuf::from("attack-trace.jsonl"));
+        assert_eq!(args.candidates, PathBuf::from("candidates.json"));
+        assert_eq!(args.hold_timeout, Duration::from_secs(3));
+        assert_eq!(
+            (args.only, args.spread_ms, args.lock_poll_ms),
+            (None, 0, 10)
+        );
+        assert!(parse(&["interleave", "attack", "--hold-timeout", "0"]).is_err());
     }
 
     #[test]

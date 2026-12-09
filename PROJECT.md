@@ -32,7 +32,7 @@ driver ──HTTP──> [record: HTTP proxy] ──> your app ──SQL, :6432�
 trace.jsonl ──> analyzer ──> candidates.json ──> gate rules ──> oracle (reset, A;B, B;A, gated run) ──> report, exit code
 ```
 
-One run: **capture** each request alone and tag its SQL; **analyze** each request for a read of a table and a later write of the same table (row locks and isolation levels are labels; only the attack decides); **attack** with two copies of a request, holding A after its read until B reads; **release** A (at once if B waits on A's lock, seen through `pg_blocking_pids`); **check** by comparing the gated result with both serial orders and the invariants.
+One run: **capture** each request alone and tag its SQL; **analyze** each request for a read of a table and a later write of the same table (row locks and isolation levels are labels; only the attack decides); **attack** with two copies of a request, holding the first copy before its write until the second copy reaches the same write (both reads are then done); **release** A (at once if B waits on A's lock, seen through `pg_blocking_pids`); **check** by comparing the gated result with both serial orders and the invariants.
 
 Stack: Rust (Tokio, hand-written protocol decoding, `pg_query`, `tokio-postgres`, `hyper`, `clap`, `serde`). Python FastAPI only for the example app.
 
@@ -41,8 +41,8 @@ Stack: Rust (Tokio, hand-written protocol decoding, `pg_query`, `tokio-postgres`
 1. Passthrough proxy and `trace.jsonl`. **Done.**
 2. vulnshop: four planted bugs, each with a safe twin (D-064). **Done.**
 3. `interleave record`: HTTP proxy, one request at a time, SQL tagged by request, `scenario.yaml`. **Done.**
-4. Analyzer: `interleave analyze` parses each statement with `pg_query` and lists each request that reads a table and later writes it, with the hold point, in `candidates.json` (D-102). **In progress.**
-5. Gate: hold after a statement; release on the second read, a lock wait, or a timeout.
+4. Analyzer: `interleave analyze` parses each statement with `pg_query` and lists each request that reads a table and later writes it, with the hold point, in `candidates.json` (D-102). **Done.**
+5. Gate: `interleave attack` sends two copies of each candidate; the gate holds the first before its write; release when the second copy reaches the write, on a lock wait, or on a timeout (D-111). **In progress.**
 6. Oracle and report: reset, two serial runs, one gated run, compare.
 7. Finer analyzer, only if false candidates show up on real apps: columns and keys, and pairs of different requests (D-102).
 8. Setup helpers: `init`, Docker service, login reuse, risk ranking.

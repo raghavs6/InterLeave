@@ -117,6 +117,7 @@ async fn start_proxy() -> (SocketAddr, Events) {
         STARTUP_TIMEOUT,
         trace,
         interleave::CurrentRequest::default(),
+        None,
         errors,
         std::future::pending(), // never shuts down; the test's runtime ends it
     ));

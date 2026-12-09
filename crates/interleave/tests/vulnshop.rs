@@ -75,6 +75,7 @@ async fn start_proxy_tagged(
         Duration::from_secs(5),
         trace,
         current,
+        None,
         errors,
         std::future::pending(),
     ));
@@ -604,29 +605,22 @@ async fn record_tags_every_statement_and_writes_the_scenario() {
 /// vulnshop's 10 requests into real files, then `interleave analyze` reads
 /// them. Every planted bug is a candidate, `/transfer_safe` (no read) is
 /// not, and the other safe twins carry their protection label (D-102..D-110).
+/// Record vulnshop's 10 requests (`endpoint_cases`) with the real
+/// `interleave record` binary into `trace` and `scenario`, on database `db`.
 #[cfg(unix)]
-#[tokio::test]
-async fn analyze_finds_every_planted_bug_in_a_recording() {
+async fn record_vulnshop(db: &str, trace: &std::path::Path, scenario: &std::path::Path) {
     use tokio::io::AsyncBufReadExt;
 
-    fresh_db("vulnshop_test_analyze").await;
-    let dir = std::env::temp_dir().join(format!("interleave-analyze-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("make temp dir");
-    let (trace, scenario, out) = (
-        dir.join("trace.jsonl"),
-        dir.join("scenario.yaml"),
-        dir.join("candidates.json"),
-    );
     let (http_port, app_port) = (free_port(), free_port());
     let mut record = Command::new(env!("CARGO_BIN_EXE_interleave"))
         .args(["record", "--listen", "127.0.0.1:0", "--upstream"])
         .arg(upstream().to_string())
         .arg("--trace")
-        .arg(&trace)
+        .arg(trace)
         .args(["--http-listen", &format!("127.0.0.1:{http_port}")])
         .args(["--app", &format!("127.0.0.1:{app_port}")])
         .arg("--scenario")
-        .arg(&scenario)
+        .arg(scenario)
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -651,11 +645,7 @@ async fn analyze_finds_every_planted_bug_in_a_recording() {
     };
     // Keep reading stderr so the pipe never fills.
     tokio::spawn(async move { while let Ok(Some(_)) = stderr.next_line().await {} });
-    let _app = wait_until_ready(
-        start_app(sql, app_port, Some("vulnshop_test_analyze")),
-        app_port,
-    )
-    .await;
+    let _app = wait_until_ready(start_app(sql, app_port, Some(db)), app_port).await;
 
     for (path, want_status, _, _) in endpoint_cases() {
         let (status, body) = http(http_port, "POST", path).await.expect("answer");
@@ -673,6 +663,20 @@ async fn analyze_finds_every_planted_bug_in_a_recording() {
         .expect("record stopped within 5 s")
         .expect("wait for record");
     assert!(status.success(), "record exit status: {status}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn analyze_finds_every_planted_bug_in_a_recording() {
+    fresh_db("vulnshop_test_analyze").await;
+    let dir = std::env::temp_dir().join(format!("interleave-analyze-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make temp dir");
+    let (trace, scenario, out) = (
+        dir.join("trace.jsonl"),
+        dir.join("scenario.yaml"),
+        dir.join("candidates.json"),
+    );
+    record_vulnshop("vulnshop_test_analyze", &trace, &scenario).await;
 
     let analyze = Command::new(env!("CARGO_BIN_EXE_interleave"))
         .arg("analyze")
@@ -760,4 +764,159 @@ async fn analyze_finds_every_planted_bug_in_a_recording() {
     assert!(found.skipped.untagged > 0);
     assert_eq!(found.skipped.no_scenario, Vec::<u64>::new());
     assert_eq!(found.skipped.unparsed.len(), 0);
+}
+
+/// Run one invariant from `scenario.example.yaml` on `db`, straight to Postgres.
+async fn invariant(db: &str, sql: &str) -> bool {
+    let pg = upstream();
+    let config = format!(
+        "host={} port={} user=postgres dbname={db}",
+        pg.ip(),
+        pg.port()
+    );
+    let (client, connection) = tokio_postgres::connect(&config, tokio_postgres::NoTls)
+        .await
+        .expect("connect to the test database");
+    tokio::spawn(connection);
+    client
+        .query_one(sql, &[])
+        .await
+        .expect("run the invariant")
+        .get(0)
+}
+
+/// Phase 5, end to end with the real binaries: record vulnshop, analyze,
+/// then `interleave attack` sends each candidate's pair through the gate.
+/// Three runs (start spreads 0, 50 and 100 ms), each from fresh data. Every
+/// run: the racy `/redeem`, `/buy` and `/transfer` break their invariants;
+/// every safe twin keeps its own; the FOR UPDATE and unique-index twins are
+/// released by the lock watcher, never by the timeout (D-111..D-118).
+#[cfg(unix)]
+#[tokio::test]
+async fn attack_breaks_each_planted_bug_on_every_run() {
+    let db = "vulnshop_test_attack";
+    fresh_db(db).await;
+    let dir = std::env::temp_dir().join(format!("interleave-attack-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make temp dir");
+    let (trace, scenario, candidates) = (
+        dir.join("trace.jsonl"),
+        dir.join("scenario.yaml"),
+        dir.join("candidates.json"),
+    );
+    record_vulnshop(db, &trace, &scenario).await;
+    let analyze = Command::new(env!("CARGO_BIN_EXE_interleave"))
+        .arg("analyze")
+        .arg("--trace")
+        .arg(&trace)
+        .arg("--scenario")
+        .arg(&scenario)
+        .arg("--out")
+        .arg(&candidates)
+        .output()
+        .await
+        .expect("run interleave analyze");
+    assert!(analyze.status.success());
+
+    for spread in ["0", "50", "100"] {
+        fresh_db(db).await;
+        let (sql_port, app_port) = (free_port(), free_port());
+        let attack = Command::new(env!("CARGO_BIN_EXE_interleave"))
+            .args(["attack", "--listen", &format!("127.0.0.1:{sql_port}")])
+            .arg("--upstream")
+            .arg(upstream().to_string())
+            .args(["--app", &format!("127.0.0.1:{app_port}")])
+            .arg("--candidates")
+            .arg(&candidates)
+            .arg("--scenario")
+            .arg(&scenario)
+            .arg("--trace")
+            .arg(dir.join("attack-trace.jsonl"))
+            .args(["--spread-ms", spread, "--app-wait", "20"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start interleave attack");
+        // Give the proxy a moment to bind; the app's pool connects at start.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _app = start_app(([127, 0, 0, 1], sql_port).into(), app_port, Some(db));
+        let out = tokio::time::timeout(Duration::from_secs(60), attack.wait_with_output())
+            .await
+            .expect("attack finished within 60 s")
+            .expect("attack ran");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "spread {spread}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let gates: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("gate: "))
+            .collect();
+        let released = |line: &str| {
+            if line.ends_with("when the second reached the write") {
+                "second"
+            } else if line.ends_with("waited on its lock") {
+                "lock"
+            } else {
+                "other"
+            }
+        };
+        let got: Vec<_> = gates.iter().map(|l| released(l)).collect();
+        assert_eq!(
+            got,
+            [
+                "second", "lock", "second", "lock", "second", "second", "second"
+            ],
+            "spread {spread}:\n{stdout}"
+        );
+
+        let check = [
+            (
+                "SELECT count(*) <= 1 FROM redemptions WHERE code = 'SAVE10'",
+                false,
+            ),
+            (
+                "SELECT count(*) <= 1 FROM redemptions_safe WHERE code = 'SAFE10'",
+                true,
+            ),
+            (
+                "SELECT stock >= 0 AND stock + (SELECT count(*) FROM orders WHERE product_id = 1) = 1 FROM products WHERE id = 1",
+                false,
+            ),
+            (
+                "SELECT stock >= 0 AND stock + (SELECT count(*) FROM orders WHERE product_id = 2) = 1 FROM products WHERE id = 2",
+                true,
+            ),
+            (
+                "SELECT sum(balance) = 100 AND min(balance) >= 0 FROM accounts WHERE id IN (1, 2)",
+                false,
+            ),
+            // Not attacked (no read): untouched.
+            (
+                "SELECT sum(balance) = 100 AND min(balance) >= 0 FROM accounts WHERE id IN (3, 4)",
+                true,
+            ),
+            // Write skew needs two *different* doctors leaving at once. Two
+            // copies of `doctor=1` cannot break it, so the racy one holds too.
+            // Phase 6 must pair different requests for this bug (open question).
+            (
+                "SELECT count(*) >= 1 FROM doctors WHERE shift = 'racy' AND on_call",
+                true,
+            ),
+            (
+                "SELECT count(*) >= 1 FROM doctors WHERE shift = 'safe' AND on_call",
+                true,
+            ),
+        ];
+        for (sql, holds) in check {
+            assert_eq!(
+                invariant(db, sql).await,
+                holds,
+                "spread {spread}: {sql}\n{stdout}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }

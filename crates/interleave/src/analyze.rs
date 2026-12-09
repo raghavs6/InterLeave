@@ -94,6 +94,15 @@ pub struct Point {
     pub index: usize,
     pub sql: String,
     pub fingerprint: String,
+    /// Which run of this exact SQL it is in the request: 1 = the first. The
+    /// gate holds before this run of `write` (D-112). Files from before this
+    /// field read as 1.
+    #[serde(default = "first")]
+    pub occurrence: u32,
+}
+
+fn first() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -284,6 +293,28 @@ pub fn analyze_files(trace: &Path, scenario: &Path, out: &Path) -> io::Result<Ca
     let mut text = serde_json::to_string_pretty(&found).map_err(io::Error::other)?;
     text.push('\n');
     std::fs::write(out, text).map_err(|e| with_path(out, e))?;
+    Ok(found)
+}
+
+/// Read `candidates.json` (for `interleave attack`).
+pub fn load_candidates(path: &Path) -> io::Result<Candidates> {
+    let text = std::fs::read_to_string(path).map_err(|e| with_path(path, e))?;
+    let found: Candidates = serde_json::from_str(&text).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {e}", path.display()),
+        )
+    })?;
+    if found.version != VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}: version {} (this build reads {VERSION})",
+                path.display(),
+                found.version
+            ),
+        ));
+    }
     Ok(found)
 }
 
@@ -480,7 +511,12 @@ fn request_candidates(steps: &[Step]) -> Vec<Found> {
 
 fn point(steps: &[Step], index: usize) -> Point {
     let step = &steps[index];
+    let same = steps[..=index]
+        .iter()
+        .filter(|s| s.line.sql == step.line.sql)
+        .count();
     Point {
+        occurrence: u32::try_from(same).unwrap_or(u32::MAX),
         seq: step.line.seq,
         index,
         sql: step.line.sql.clone(),
@@ -958,6 +994,29 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("line 3"), "{err}");
+    }
+
+    #[test]
+    fn occurrence_counts_the_same_sql_earlier_in_the_request() {
+        let t = trace(&[
+            (Some(1), "UPDATE t SET a = 1"), // a write with no read before it
+            (Some(1), "SELECT a FROM t"),
+            (Some(1), "UPDATE t SET a = 1"),
+        ]);
+        let out = analyze(&t, &scenario(vec![request(1, "POST", "/x")]));
+        let c = &out.candidates[0];
+        assert_eq!(
+            (c.read.occurrence, c.write.index, c.write.occurrence),
+            (1, 2, 2)
+        );
+        // A file written before the field existed reads as occurrence 1.
+        let old = r#"{"seq":1,"index":0,"sql":"x","fingerprint":"f"}"#;
+        assert_eq!(
+            serde_json::from_str::<Point>(old)
+                .expect("old point")
+                .occurrence,
+            1
+        );
     }
 
     #[test]

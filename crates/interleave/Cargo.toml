@@ -16,11 +16,12 @@ hyper-util = { version = "0.1", features = ["tokio", "http1", "client-legacy"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
+# The gate's lock watcher: a side connection that asks pg_blocking_pids (D-007, D-113).
+# Also the real Rust driver in tests (D-052).
+tokio-postgres = "0.7"
 # scenario.yaml (D-093): the YAML organization's fork of the deprecated serde_yaml.
 yaml_serde = "0.10"
 
 [dev-dependencies]
 # Tests only: run psql/pgbench as async child processes with a time limit.
-tokio = { version = "1.54", features = ["process", "time"] }
-# Tests only: a real Rust driver through the proxy (D-052).
-tokio-postgres = "0.7"
+tokio = { version = "1.54", features = ["process", "time", "test-util"] }
