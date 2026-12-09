@@ -15,6 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+mod analyze;
 mod decode;
 mod frame;
 mod http;
@@ -23,6 +24,7 @@ mod startup;
 mod trace;
 mod track;
 
+pub use analyze::{Candidates, analyze, load_trace};
 pub use http::{HttpConfig, Recorded, serve_http};
 pub use scenario::{Request as ScenarioRequest, Scenario};
 pub use trace::{
