@@ -29,7 +29,7 @@ Each step has its own file in [`docs/phase3/`](phase3/): the design before the c
 
 ## Status
 
-Done. How it works, and why: [phase3-brief.md](phase3-brief.md). From D-089 on, the phase's remaining choices were made together once, then built without per-step stops; the step notes below cover steps 1 and 2 only.
+Done. The teaching brief is in the project files, not the repo (D-101). From D-089 on, the phase's remaining choices were made together once, then built without per-step stops; the step notes below cover steps 1 and 2 only.
 
 | Choice | Decision |
 |---|---|

@@ -19,7 +19,7 @@ Write for him in plain English: short sentences, active voice, a term defined on
 3. **Fix bugs test-first.** Write a test that fails because of the bug, then fix the cause, not the symptom.
 4. **Attack the diff once before the PR.** Look for ways to break it (hangs, wrong bytes, error paths, cancellation). Keep only findings that a test or a run proves.
 5. **One PR per phase,** checked by CI and the Gemini review. The PR says why, lists the D-numbers, and says how each part was verified.
-6. **Write a teaching brief** at the end: how the parts work and why, one diagram at a time, what would break with another choice, with links to the D-entries. *Why:* Raghav learns the design from the brief, not by reading every line.
+6. **Write a teaching brief** at the end: how the parts work and why, one diagram at a time, what would break with another choice, with links to the D-entries. *Why:* Raghav learns the design from the brief, not by reading every line. The brief and its images go only in the project files (`/mnt/project-files/phaseN/`), never in the repo. *Why:* it is Raghav's learning material, not part of the product (D-101).
 
 A new choice found while building: make it, log it, and point it out in the brief.
 
@@ -58,4 +58,4 @@ A new choice found while building: make it, log it, and point it out in the brie
 
 ## Where things live
 
-`PROJECT.md` (brief), the decision log (project files, not git), `docs/` (per-phase plans, step notes, briefs, benchmarks), `examples/vulnshop/` (the racy test app), `GEMINI.md` (what the PR reviewer checks).
+`PROJECT.md` (brief), the decision log (project files, not git), `docs/` (per-phase plans, step notes, benchmarks), `examples/vulnshop/` (the racy test app), `GEMINI.md` (what the PR reviewer checks).
