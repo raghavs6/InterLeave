@@ -32,7 +32,7 @@ pub struct TraceLine {
 /// Read `trace.jsonl`. A line that is not valid JSON is an error that names
 /// its line number: the file is ours, so a bad line means a bad file.
 pub fn load_trace(path: &Path) -> io::Result<Vec<TraceLine>> {
-    let text = std::fs::read_to_string(path)?;
+    let text = std::fs::read_to_string(path).map_err(|e| with_path(path, e))?;
     text.lines()
         .enumerate()
         .filter(|(_, line)| !line.trim().is_empty())
@@ -45,6 +45,15 @@ pub fn load_trace(path: &Path) -> io::Result<Vec<TraceLine>> {
             })
         })
         .collect()
+}
+
+/// An I/O error that names its file: "scenario.yaml: No such file or directory".
+fn with_path(path: &Path, e: io::Error) -> io::Error {
+    let text = e.to_string();
+    if text.contains(&path.display().to_string()) {
+        return e; // already named (a parse error from `Scenario::load`)
+    }
+    io::Error::new(e.kind(), format!("{}: {text}", path.display()))
 }
 
 /// What `candidates.json` holds.
@@ -270,11 +279,11 @@ fn level(node: &Node) -> Option<Protection> {
 /// (pretty JSON, so a person can read it and delete a candidate by hand).
 pub fn analyze_files(trace: &Path, scenario: &Path, out: &Path) -> io::Result<Candidates> {
     let lines = load_trace(trace)?;
-    let scenario = Scenario::load(scenario)?;
+    let scenario = Scenario::load(scenario).map_err(|e| with_path(scenario, e))?;
     let found = analyze(&lines, &scenario);
     let mut text = serde_json::to_string_pretty(&found).map_err(io::Error::other)?;
     text.push('\n');
-    std::fs::write(out, text)?;
+    std::fs::write(out, text).map_err(|e| with_path(out, e))?;
     Ok(found)
 }
 

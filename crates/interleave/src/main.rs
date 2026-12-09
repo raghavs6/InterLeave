@@ -15,9 +15,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// even with candidates: a candidate is a suspect, not a proven bug (D-108).
 fn run_analyze(args: AnalyzeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let found = interleave::analyze_files(&args.trace, &args.scenario, &args.out)?;
-    print!("{}", interleave::summary(&found));
     eprintln!("interleave: wrote {}", args.out.display());
-    Ok(())
+    // `print!` panics when stdout is closed (`interleave analyze | head`).
+    // A reader that stopped reading is not an error: the file is written.
+    let summary = interleave::summary(&found);
+    match std::io::Write::write_all(&mut std::io::stdout(), summary.as_bytes()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Run the HTTP proxy and the SQL proxy side by side until SIGINT or SIGTERM.
