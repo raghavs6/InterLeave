@@ -36,6 +36,13 @@ fn upstream() -> SocketAddr {
 /// Start the proxy on a free port. Return its address, the runs it reports,
 /// and the connection errors it reports.
 async fn start_proxy() -> (SocketAddr, Arc<Mutex<Vec<Event>>>, Arc<Mutex<Vec<String>>>) {
+    start_proxy_tagged(interleave::CurrentRequest::default()).await
+}
+
+/// Like `start_proxy`, with statements tagged from `current` (record mode).
+async fn start_proxy_tagged(
+    current: interleave::CurrentRequest,
+) -> (SocketAddr, Arc<Mutex<Vec<Event>>>, Arc<Mutex<Vec<String>>>) {
     let listener = interleave::bind("127.0.0.1:0".parse().expect("valid literal address"))
         .await
         .expect("bind to a free port");
@@ -67,6 +74,7 @@ async fn start_proxy() -> (SocketAddr, Arc<Mutex<Vec<Event>>>, Arc<Mutex<Vec<Str
         upstream(),
         Duration::from_secs(5),
         trace,
+        current,
         errors,
         std::future::pending(),
     ));
@@ -296,28 +304,16 @@ fn expected(lines: &[&str]) -> Vec<(&'static str, String)> {
         .collect()
 }
 
-/// The pattern the analyzer will look for (phase 4): a SELECT that reads `table`,
-/// and after it an UPDATE or INSERT that writes `table`.
-fn reads_then_writes(trace: &[(&'static str, String)], table: &str) -> bool {
-    let read = trace
-        .iter()
-        .position(|(_, sql)| sql.starts_with("SELECT") && sql.contains(&format!("FROM {table} ")));
-    let write = trace.iter().rposition(|(_, sql)| {
-        sql.starts_with(&format!("UPDATE {table} "))
-            || sql.starts_with(&format!("INSERT INTO {table} "))
-    });
-    matches!((read, write), (Some(r), Some(w)) if r < w)
-}
-
-#[tokio::test]
-async fn every_endpoint_has_its_sql_in_the_trace() {
-    fresh_db("vulnshop_test_trace").await;
-    let (proxy, runs, errors) = start_proxy().await;
-    let port = free_port();
-    let _app = wait_until_ready(start_app(proxy, port, Some("vulnshop_test_trace")), port).await;
-
-    // (request, expected status, expected runs, table that the racy pattern reads and writes)
-    let cases: [(&str, u16, Vec<_>, Option<&str>); 10] = [
+/// (request, expected status, expected runs, table that the racy pattern reads
+/// and writes), for the 10 requests in order, starting from a fresh database.
+#[allow(clippy::type_complexity)]
+fn endpoint_cases() -> Vec<(
+    &'static str,
+    u16,
+    Vec<(&'static str, String)>,
+    Option<&'static str>,
+)> {
+    vec![
         (
             "/redeem?code=SAVE10",
             200,
@@ -438,7 +434,30 @@ async fn every_endpoint_has_its_sql_in_the_trace() {
             ]),
             None,
         ),
-    ];
+    ]
+}
+
+/// The pattern the analyzer will look for (phase 4): a SELECT that reads `table`,
+/// and after it an UPDATE or INSERT that writes `table`.
+fn reads_then_writes(trace: &[(&'static str, String)], table: &str) -> bool {
+    let read = trace
+        .iter()
+        .position(|(_, sql)| sql.starts_with("SELECT") && sql.contains(&format!("FROM {table} ")));
+    let write = trace.iter().rposition(|(_, sql)| {
+        sql.starts_with(&format!("UPDATE {table} "))
+            || sql.starts_with(&format!("INSERT INTO {table} "))
+    });
+    matches!((read, write), (Some(r), Some(w)) if r < w)
+}
+
+#[tokio::test]
+async fn every_endpoint_has_its_sql_in_the_trace() {
+    fresh_db("vulnshop_test_trace").await;
+    let (proxy, runs, errors) = start_proxy().await;
+    let port = free_port();
+    let _app = wait_until_ready(start_app(proxy, port, Some("vulnshop_test_trace")), port).await;
+
+    let cases = endpoint_cases();
     for (path, want_status, want_runs, racy_table) in cases {
         let (status, got) = traced(port, &runs, path).await;
         assert_eq!(status, want_status, "{path}");
@@ -487,4 +506,96 @@ async fn two_requests_at_once_go_through_the_proxy() {
         *errors.lock().expect("never poisoned"),
         Vec::<String>::new()
     );
+}
+
+/// Phase 3: record vulnshop's 10 requests through `interleave record`'s two
+/// halves. Each statement carries the id of the request that sent it, each
+/// request's statements are exactly its D-074 list, and `scenario.yaml` lists
+/// the 10 requests in order (D-076, D-090, D-095).
+#[tokio::test]
+async fn record_tags_every_statement_and_writes_the_scenario() {
+    fresh_db("vulnshop_test_record").await;
+    let current = interleave::CurrentRequest::default();
+    let (proxy, runs, errors) = start_proxy_tagged(current.clone()).await;
+    let port = free_port();
+    let _app = wait_until_ready(start_app(proxy, port, Some("vulnshop_test_record")), port).await;
+    let listener = interleave::bind("127.0.0.1:0".parse().expect("valid literal address"))
+        .await
+        .expect("bind to a free port");
+    let record_port = listener.local_addr().expect("bound").port();
+    let scenario_path = std::env::temp_dir().join(format!(
+        "interleave-record-{}-{}.yaml",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after 1970")
+            .as_nanos()
+    ));
+    let config = interleave::HttpConfig {
+        app: ([127, 0, 0, 1], port).into(),
+        max_body: 1024 * 1024,
+        scenario: scenario_path.clone(),
+    };
+    tokio::spawn(interleave::serve_http(
+        listener,
+        config,
+        current,
+        std::future::pending(),
+    ));
+    // The readiness checks went straight to the app; forget their lines.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    runs.lock().expect("never poisoned").clear();
+
+    let cases = endpoint_cases();
+    for (path, want_status, _, _) in &cases {
+        let (status, body) = http(record_port, "POST", path).await.expect("answer");
+        assert_eq!(status, *want_status, "{path}: {body}");
+    }
+    // A line can reach the test a moment after its answer; its tag was taken
+    // when the statement was forwarded, so it is right anyway.
+    let total: usize = cases.iter().map(|(_, _, want, _)| want.len()).sum();
+    for _ in 0..500 {
+        if runs.lock().expect("never poisoned").len() >= total {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let events = std::mem::take(&mut *runs.lock().expect("never poisoned"));
+    assert_eq!(events.len(), total, "no extra and no missing statements");
+    for (i, (path, _, want, _)) in cases.iter().enumerate() {
+        let id = i as u64 + 1;
+        let got: Vec<_> = events
+            .iter()
+            .filter(|e| e.request == Some(id))
+            .map(|e| kind_and_sql(&e.run))
+            .collect();
+        assert_eq!(&got, want, "request {id} ({path})");
+    }
+    assert_eq!(
+        *errors.lock().expect("never poisoned"),
+        Vec::<String>::new()
+    );
+
+    let scenario = interleave::Scenario::load(&scenario_path).expect("read scenario.yaml");
+    std::fs::remove_file(&scenario_path).ok();
+    assert_eq!(scenario.app, format!("127.0.0.1:{port}"));
+    let got: Vec<_> = scenario
+        .requests
+        .iter()
+        .map(|r| {
+            (
+                r.id,
+                r.method.as_str(),
+                r.path.as_str(),
+                r.status,
+                r.body.as_str(),
+            )
+        })
+        .collect();
+    let want: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (path, status, _, _))| (i as u64 + 1, "POST", *path, *status, ""))
+        .collect();
+    assert_eq!(got, want);
 }

@@ -7,9 +7,15 @@ description = "Finds race bugs in Postgres-backed web apps and makes them happen
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
+# Record mode's HTTP proxy (D-078): server side and the client to the app.
+http-body-util = "0.1"
+hyper = { version = "1.13", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "client-legacy"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
+# scenario.yaml (D-093): the YAML organization's fork of the deprecated serde_yaml.
+yaml_serde = "0.10"
 
 [dev-dependencies]
 # Tests only: run psql/pgbench as async child processes with a time limit.
