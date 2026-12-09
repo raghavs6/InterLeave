@@ -44,6 +44,9 @@ pub enum Release {
     LockWait,
     /// Nothing else happened within the hard timeout.
     Timeout,
+    /// The held connection closed (the app or Postgres dropped it) before any
+    /// release. Seen when the second copy arrives, or at `disarm`.
+    Closed,
 }
 
 /// What happened between `arm` and `disarm`.
@@ -52,7 +55,7 @@ pub struct Outcome {
     /// A copy was held. False if no copy reached the hold point at a batch start.
     pub held: bool,
     /// How the hold ended. `None` if nothing was held, or the hold was still
-    /// open at `disarm` (its connection closed or the proxy stopped).
+    /// open at `disarm` (the proxy stopped).
     pub release: Option<Release>,
     /// From the start of the hold to its release.
     pub held_for: Duration,
@@ -126,6 +129,10 @@ impl Gate {
     /// waiting is let go (its signal is dropped).
     pub fn disarm(&self) -> Outcome {
         let mut state = self.state();
+        // A hold whose waiter is gone: its connection closed mid-hold.
+        if !state.done && state.release_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
+            finish(&mut state, Release::Closed);
+        }
         let outcome = state.outcome;
         *state = State::default();
         outcome
@@ -147,10 +154,14 @@ impl Gate {
             return Arrival::Pass;
         }
         match state.release_tx.take() {
-            // The second copy: let the first one go, and go on.
+            // The second copy: let the first one go, and go on. If the send
+            // fails, the held copy's connection already closed.
             Some(tx) => {
-                let _ = tx.send(());
-                finish(state, Release::SecondCopy);
+                let release = match tx.send(()) {
+                    Ok(()) => Release::SecondCopy,
+                    Err(()) => Release::Closed,
+                };
+                finish(state, release);
                 Arrival::Pass
             }
             // The first copy: hold it.
@@ -308,6 +319,30 @@ mod tests {
         let start = Instant::now();
         gate.wait(waiter, pending()).await;
         assert_eq!(start.elapsed(), Duration::ZERO, "no timeout needed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_copy_that_closes_is_reported_as_closed() {
+        // The held connection drops mid-hold: its wait future is cancelled.
+        let gate = armed(3);
+        let waiter = must_wait(gate.arrive(1, WRITE));
+        let held = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.wait(waiter, pending()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        held.abort();
+        let _ = held.await;
+        // The second copy still goes on, but did not release anything.
+        assert!(passes(gate.arrive(2, WRITE)));
+        let outcome = gate.disarm();
+        assert!(outcome.held);
+        assert_eq!(outcome.release, Some(Release::Closed));
+
+        // Closed with no second copy: `disarm` sees it too.
+        let gate = armed(3);
+        drop(must_wait(gate.arrive(1, WRITE)));
+        assert_eq!(gate.disarm().release, Some(Release::Closed));
     }
 
     #[tokio::test]
