@@ -30,7 +30,8 @@ Early. Nothing is ready to use yet.
 - Done: phase 1, a proxy that passes all traffic through and writes every SQL statement to `trace.jsonl`.
 - Done: phase 2, [vulnshop](examples/vulnshop/), an example app with four planted race bugs and a safe twin for each, tested through the proxy.
 - Done: phase 3, `interleave record`. It sits in front of your app too, lets one HTTP request through at a time, tags each SQL statement with the request that sent it, and writes the requests to `scenario.yaml`.
-- Later: find risky reads, the gate, the bug check, and reports. See the build plan in [PROJECT.md](PROJECT.md).
+- Done (phase 4, in review): `interleave analyze`. It reads a recording and lists each request that reads a table and later writes it: the suspects for the attack.
+- Later: the gate, the bug check, and reports. See the build plan in [PROJECT.md](PROJECT.md).
 
 ## Build and run (phase 1)
 
@@ -60,6 +61,14 @@ interleave record --upstream 127.0.0.1:5432 --listen 127.0.0.1:6432 \
 ```
 
 Point your app's database at port 6432, and send your tests or clicks to port 8080 instead of 8000. Requests reach the app one at a time. Each line of `trace.jsonl` gets `"request": N`, and `scenario.yaml` lists request N (method, path, headers, body, status). Add invariants to it by hand. Press Ctrl-C to stop. The scenario is rewritten after every request, so a hard kill loses at most one. `scenario.yaml` keeps `Authorization` and `Cookie` headers as sent: do not commit it if they are real logins. Example: [examples/vulnshop/scenario.example.yaml](examples/vulnshop/scenario.example.yaml).
+
+## Find the suspects (phase 4)
+
+```sh
+interleave analyze            # reads trace.jsonl and scenario.yaml, writes candidates.json
+```
+
+Run it in the folder where `record` wrote its files (or pass `--trace`, `--scenario`, `--out`). It needs no database. For each request that reads a table and later writes the same table, it prints the request, the table, and the statement after which the attack will hold it. `FOR UPDATE` and `SERIALIZABLE` are shown as labels, not dropped: only the attack can prove a request safe. A candidate is a suspect, not a bug, so the exit code is 0.
 
 ## Learn more
 
