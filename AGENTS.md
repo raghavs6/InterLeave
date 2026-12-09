@@ -1,180 +1,61 @@
 # AGENTS.md
 
-Rules for any AI agent that works in this repo. They reduce common LLM coding mistakes. Merge them with task-specific instructions as needed.
+Rules for AI agents in this repo. Each rule says why it exists. If a rule is wrong for the task, say so instead of quietly breaking it.
 
-This project uses AI to write code, but not to replace my understanding. Claude writes the code. I must understand every design decision in it.
+## The project
 
-**Tradeoff:** These rules prefer care over speed. For trivial tasks, use judgment.
+InterLeave is a Rust proxy between a web app and Postgres. It records each SQL statement, finds "read, then write" patterns, and holds one transaction after its read until a second one also reads, so a race bug happens on every run. It is an open-source tool, not a research project. The brief is `PROJECT.md`; every decision and its reasons are in `DECISIONS.md`.
 
-## Who I am (calibrate to this)
+## Who you work with
 
-Sophomore CS student. Comfortable with Go, Python, Docker, Postgres, Redis, gRPC. Background in systems research: formal verification of HBase's region split protocol (TLA+, invariants, rollback correctness) and TLA+ specs for the CORFU shared log at NYU. I also built quotad, a rate-limit proxy in Go.
+Raghav, a CS student. He knows distributed systems, Go, Postgres and protocol reasoning well (TLA+ work on HBase and CORFU). He is new to Rust, async Rust (Tokio, `Send`, lifetimes across `.await`), the Postgres wire protocol, and benchmarking. He builds this to learn, so explain Rust, tooling and protocol details more than general concurrency.
 
-So: I understand distributed systems and protocol reasoning well. I am **new to Rust**. I have little experience with async Rust (Tokio, `Send`, lifetimes across `.await`), the Postgres wire protocol, and benchmarking methods. Explain Rust, tooling and protocol details more than general concurrency ideas. Do not hand me finished code without the design choice behind it. I build this to learn.
+Write for him in plain English: short sentences, active voice, a term defined once when it first appears, a small example (the default is two requests redeeming coupon `SAVE10`), and a diagram when more than two parts move.
 
-## 0. What interLeave is (keep every change consistent with this)
+## How a phase runs
 
-interLeave finds race bugs in web backends that use Postgres, and makes each bug happen on every run. It is a proxy between the app and Postgres. It records every SQL statement, finds "read, then write" patterns, and holds one transaction after its read until a second transaction also reads. It is an open-source product, not a research project: **no formal verification or TLA+.**
+1. **Decide up front, together.** Before code, bring every real choice for the phase. For each option, say how it works, then its pros and cons, then your lean. Also show the data shapes and interfaces between parts (file formats, structs that cross modules), because those are the costliest to change later. Raghav picks. *Why:* he learns the design by choosing it, and the build then needs no stops.
+2. **Build the whole phase on its branch** (`phase-N-name`, from the latest `main`, one writer at a time). Commit often and push. *Why:* small commits are easy to read back, and pushed work is not lost.
+3. **Fix bugs test-first.** Write a test that fails because of the bug, then fix the cause, not the symptom.
+4. **Attack the diff once before the PR.** Look for ways to break it (hangs, wrong bytes, error paths, cancellation). Keep only findings that a test or a run proves.
+5. **One PR per phase,** checked by CI and the Gemini review. The PR says why, lists the D-numbers, and says how each part was verified.
+6. **Write a teaching brief** at the end: how the parts work and why, one diagram at a time, what would break with another choice, with links to the D-entries. *Why:* Raghav learns the design from the brief, not by reading every line.
 
-Full brief: `PROJECT.md`. Every decision and its reasons: `DECISIONS.md`.
+A new choice found while building: make it, log it, and point it out in the brief.
 
-Settled decisions (argue against them per section 3 if they are wrong, but do not silently change them):
-- **All Rust, one Cargo workspace.** No C++ part. Python only for the example app and a pytest helper later.
-- **Stack:** Tokio, protocol messages decoded by hand with length checks (D-039, not the `pgwire` crate), `pg_query` crate (the real Postgres parser), `tokio-postgres` for the side connection, `hyper` for the HTTP record proxy, `clap`, `serde`. `axum` for the control API later.
-- **Intercept at the Postgres wire protocol.** The app changes only its database port (5432 to 6432). No app code changes, no ORM plugins.
-- **Test database only, never production.** Reset the database from a Postgres template (`CREATE DATABASE ... TEMPLATE`) before each run.
-- **The gate** holds a connection only at message boundaries, never inside a pipeline. It releases on the second read, on a lock wait seen through `pg_blocking_pids`, or on a hard timeout.
-- **A bug needs proof.** Report a bug only when a gated run breaks the data (it matches neither serial order, or an invariant fails).
-- **v1 developer flow:** `interleave init`, `interleave record` (HTTP proxy, one request at a time, writes the scenario), one Docker compose service, reused login, risk-ranked endpoints. Hand-written YAML is the fallback. OpenAPI import is deferred.
-- **MVP declines TLS** (answers `N` to SSLRequest). The proxy runs on localhost or in CI.
+## Records
 
-## 1. How we work: explain → agree → build
+- **Log every decision in `DECISIONS.md`** with the template at its top, in the same PR as the work. A decision is any choice between real options (crate, format, protocol detail, test method, scope cut). Never rewrite an entry; add one that says "Supersedes D-NNN" and change only the old one's status line. *Why:* it is how Raghav looks back and learns.
+- **Every commit ends with** `Co-Authored-By: Raghav <206020275+raghavs6@users.noreply.github.com>` (D-015).
+- If a decision changes a fact in `PROJECT.md` or a rule here, update that file in the same PR.
 
-**No code appears until I have seen the reasoning and signed off on it.** In that order, every step.
+## Settled design (argue in a new D-entry if one is wrong)
 
-- Before major work, make sure I understand the goal, inputs, outputs, state, dependencies, and important failure cases.
-- Explain the step first: what it does, every design decision in it, the alternatives, and why this one.
-- Name tradeoffs on both sides, then recommend. Do not pick silently.
-- Let me take part in architecture and important design decisions.
-- Wait for my go. Then write the code. Implement aggressively; do not make me type code or boilerplate for learning's sake.
-- Verify against the step's stated check. Then commit. Then the next step. Open a PR only when a major phase is done (section 4).
-- If an explanation is too big to hold in my head at once, the step is too big. Split it.
+- All Rust, one Cargo workspace. Python only for the example app.
+- Intercept at the Postgres wire protocol, so the app changes only its database port. No app code changes, no ORM plugins.
+- Protocol messages are decoded by hand with length checks (D-039).
+- Test databases only, never production, in code, tests, examples or docs. *Why:* the gate breaks data on purpose.
+- The gate holds a connection only at message boundaries, never inside a pipeline, and always has a release: the second read, a lock wait seen through `pg_blocking_pids`, or a hard timeout. *Why:* otherwise a test hangs.
+- A bug is reported only with proof: the gated result matches neither serial order, or an invariant fails.
+- No TLS in the MVP: the proxy answers `N` to SSLRequest.
 
-Section 7 covers *how* to explain. This section is about *when*.
+## Code rules
 
-## 2. Log every decision in DECISIONS.md
+- New crates need a reason, Raghav's OK in the up-front talk, and a D-entry. *Why:* each crate is code he has to understand.
+- No `unwrap()`/`expect()` on network bytes or user input; return an error. *Why:* a panic drops every connection.
+- No `unsafe` without his OK and a D-entry.
+- Every spawned task has an owner and a way to stop; a held connection obeys shutdown and the hard timeout. *Why:* a hung proxy hangs the user's test suite.
+- Ports, timeouts and paths are flags or config.
+- Simplest code that works. No traits or generics for one use, no options nobody asked for. Touch only what the task needs.
 
-`DECISIONS.md` is how I look back and learn. Keep it complete.
+## Tests
 
-- **After every decision, add an entry to `DECISIONS.md`.** A decision is any choice between real options: a crate, a file format, a protocol detail, a test method, a scope cut, a name. If I would ask "why did we do it this way?" in a month, it is a decision.
-- Add the entry in the same commit (or at least the same PR) as the work it explains.
-- Use the entry template at the top of `DECISIONS.md`: what we decided, why, the alternatives we rejected and why, and what to learn from it.
-- Number entries in order (D-001, D-002, …). Newest at the bottom.
-- **Never rewrite an old entry.** If a decision changes, add a new entry that says "Supersedes D-00N", and change only the old entry's status line to "Superseded by D-00M".
-- If a decision in `DECISIONS.md` changes a rule in this file or a fact in `PROJECT.md`, update those files in the same PR.
-- Write entries in the plain English style of section 7.
+- Real Postgres (16 to 18) and real drivers (psql, pgbench, psycopg, later pgx and Prisma), never mocks. *Why:* a mock hides exactly the protocol bugs we need to catch. ORMs use the extended protocol, so test it.
+- Gate timing tests use `tokio::time::pause()` or injected time, not real sleeps.
+- Each planted bug in `examples/vulnshop` has a safe twin. Target: every planted bug found, nothing reported on a twin.
+- Benchmarks: 5 runs per configuration, report average and range; a difference counts only if the ranges do not overlap. Gated results are reported next to ungated ones at a named start spread (D-073).
+- Prove claims about crates, tools and Postgres with a short experiment or a Postgres docs link.
 
-## Rust conventions
+## Where things live
 
-- Standard library and Tokio first. Every new crate needs a stated reason, my sign-off, and a `DECISIONS.md` entry.
-- Before any commit: `cargo fmt --check` is clean, `cargo clippy --all-targets -- -D warnings` is clean, `cargo test` passes.
-- No `unsafe` without my sign-off and a `DECISIONS.md` entry.
-- No `unwrap()` or `expect()` on network bytes or user input. Return an error. `expect` is fine in tests and for true invariants, with a message that says why it cannot fail.
-- Every spawned task has a clear owner and a way to stop (a cancellation token or a dropped channel). A held connection respects shutdown and the hard timeout, so the test never hangs.
-- Ports, timeouts, and file paths are config or flags, never hard-coded.
-
-## Test bench rules
-
-- **Real Postgres, never a mock.** Use Docker or testcontainers with Postgres 16 to 18. A mock hides the protocol bugs we most need to catch.
-- **Real drivers.** Test the proxy with `psql`, `pgbench`, psycopg, and later pgx and Prisma. ORMs use the extended query protocol, so test it from day one.
-- **Planted-bug corpus.** Each racy example (lost update, write skew, check-then-insert, oversell) has a safe twin (`FOR UPDATE`, atomic `UPDATE ... WHERE`, unique constraint, SERIALIZABLE). Target: 100% of planted bugs found, 0 bugs reported on safe twins.
-- **Gated versus ungated.** Compare the gate (1 run) with plain concurrent load (for example 200 runs). Report both numbers.
-- **Repeat runs.** 5 runs per benchmark configuration. Report average and range. A result counts only if the ranges do not overlap. Never report a single run as a finding.
-- Unit tests for gate logic must not sleep for real timeouts. Inject time or use `tokio::time::pause()`, so the tests are fast and exact. The real clock is for end-to-end tests.
-- Proxy overhead: measure with `pgbench` directly and through the proxy. Report p50 and p99 added latency.
-- **Never point interLeave at a production database**, in tests, examples, or docs.
-
-## 3. Think before coding; push back
-
-**Do not assume. Do not hide confusion. Surface tradeoffs.**
-
-- State your assumptions. If you are not sure, ask.
-- If more than one meaning is possible, show them. Do not pick silently.
-- If something is unclear, stop. Name what is confusing. Ask.
-- If a simpler approach exists, say so. Push back when needed.
-- Argue against `PROJECT.md` or `DECISIONS.md` when they are wrong. An approved plan is not evidence.
-- Flag speculative abstractions even when a plan calls for them.
-- Push back if I scope badly or build the wrong thing next.
-- Correct me clearly when my technical reasoning is wrong.
-
-## 4. Tiny, goal-driven, verifiable steps
-
-**Define success criteria. Loop until verified.**
-
-- One new thing per step. If a step has two new things in it, it is two steps.
-- Write the success check before the code. Turn tasks into verifiable goals:
-  - "Add validation" → "Write tests for invalid inputs, then make them pass"
-  - "Fix the bug" → "Write a test that reproduces it, then make it pass"
-  - "Refactor X" → "Make sure tests pass before and after"
-- For multi-step tasks, state a short plan:
-  ```
-  1. [Step] → verify: [check]
-  2. [Step] → verify: [check]
-  3. [Step] → verify: [check]
-  ```
-- Strong success criteria let you loop alone. Weak criteria ("make it work") need constant questions.
-- **Commit often.** At least one commit per verified step, and smaller commits are fine. Push after each commit so no work is lost. The message says *why*, not only what.
-- **Every commit lists me as a co-author.** End every commit message with this trailer line, after a blank line and next to any other trailers:
-  ```
-  Co-Authored-By: Raghav <206020275+raghavs6@users.noreply.github.com>
-  ```
-- **One branch per major phase.** A phase is one item of the build plan in `PROJECT.md`. Name the branch `phase-N-short-name` (for example `phase-1-proxy`) and start it from the latest `main`. All the phase's commits go on that branch. Only one agent or thread commits to a phase branch at a time. Never commit directly to `main`.
-- **Open PRs only after each major phase**, not for every change. Open one PR from the phase branch when the phase is done. The PR description explains the why, the design decisions (with their `DECISIONS.md` numbers), and how each step was verified.
-- Never batch several steps into one turn, even when each is small.
-
-## 5. Simplicity first
-
-**Minimum code that solves the problem. Nothing speculative.**
-
-- No features beyond what was asked.
-- No abstractions (traits, generics) for single-use code.
-- No "flexibility" or "configurability" that was not requested.
-- No error handling for impossible cases.
-- If you write 200 lines and it could be 50, rewrite it.
-
-Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes, simplify.
-
-## 6. Surgical changes
-
-**Touch only what you must. Clean up only your own mess.**
-
-When you edit existing code:
-- Do not "improve" nearby code, comments, or formatting.
-- Do not refactor things that are not broken.
-- Match the existing style, even if you would do it differently.
-- If you see unrelated dead code, mention it. Do not delete it.
-
-When your changes create orphans:
-- Remove imports, variables, and functions that YOUR changes made unused.
-- Do not remove dead code that was there before, unless asked.
-
-The test: every changed line traces directly to the request.
-
-## 7. Verify claims, do not assert them
-
-- Prove tool, crate, and protocol behavior in the terminal before I act on it.
-- Prefer a short experiment over a claim: a throwaway test, `psql` through the proxy, a hex dump of the bytes, a `pg_blocking_pids` query in a second terminal.
-- Claims about Postgres behavior (isolation levels, locks, protocol messages) need a source (Postgres docs link) or a check against real Postgres.
-- When a check proves you wrong, say so plainly, correct the record, and move on.
-
-## 8. Explain like I am learning
-
-**I am learning. Explain every concept in simple, plain English.**
-
-Use the style of ASD-STE100 Simplified Technical English:
-- Short sentences. One idea in each sentence.
-- Active voice ("the gate holds the connection", not "the connection is held").
-- Common words. When a technical term is necessary, define it once in one short sentence. Long documents start with a short word list.
-- Use simple analogies (the gate is a traffic light; the proxy is a middleman).
-- Show *why* something matters before *how* it works.
-- After the explanation, give a tiny concrete example I can picture. The coupon race (two requests redeem `SAVE10`) is the default example.
-- Add a diagram when the explanation has more than two moving parts.
-- It is fine to repeat across sessions. Assume I am still building intuition.
-
-Apply this whenever you:
-- Introduce a new crate, Rust feature (ownership, lifetimes, traits, async), or pattern.
-- Use a term like "future", "task", "borrow", "pipeline", "fingerprint", "isolation level".
-- Make a design decision I might not have seen before.
-
-## 9. After building: understanding mode
-
-After substantial work, switch from building to understanding:
-- Trace the important path end to end with me (bytes in from the app, through decoder, gate and tracer, out to Postgres).
-- Look at failure paths, concurrency issues, and performance. For interLeave that always includes: a client that disconnects while the gate holds it, Postgres that drops the connection mid-transaction, a lock wait that the gate must detect, an extended-protocol pipeline, and a gate timeout.
-
-## 10. Where things live
-
-- `PROJECT.md`: the brief. Problem, users, scope, architecture, build plan, success targets, open questions.
-- `DECISIONS.md`: the decision log (section 2). Update it after every decision.
-- `docs/`: per-step design write-ups (for example `docs/step1-passthrough.md`), written for sign-off before the code, and benchmark results.
-- Longer explanations go in a file, not in chat.
+`PROJECT.md` (brief), `DECISIONS.md` (decision log), `docs/` (per-phase plans, step notes, briefs, benchmarks), `examples/vulnshop/` (the racy test app), `GEMINI.md` (what the PR reviewer checks).

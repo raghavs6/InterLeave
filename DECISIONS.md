@@ -2,7 +2,7 @@
 
 This file is a log of every decision in interLeave. Each entry says what we decided, why, which options we did not pick, and what to learn from it. Read it to see how the project got to where it is.
 
-Rules (also in `AGENTS.md`, section 2):
+Rules (also in `AGENTS.md`):
 - Add an entry after every decision, in the same PR as the work.
 - Newest entry at the bottom. Number entries in order.
 - Never rewrite an old entry. To change a decision, add a new entry that says "Supersedes D-00N". Then change only the old entry's **Status** line.
@@ -1079,3 +1079,16 @@ Rules (also in `AGENTS.md`, section 2):
   - Send stderr to `Stdio::null()`: no block, but we lose the app's error, which is what told us the cause here.
   - Only the timeout: the test would fail, but with "no answer" instead of the real error, because the app would still be frozen.
 - **Learn:** A pipe to a child process is a small buffer, not a log. If nobody reads it while the child runs, the child freezes when the buffer is full.
+
+## D-089: Decide once per phase, build without stops, and keep the rule files short
+
+- **Date:** 2026-12-09
+- **Status:** Accepted
+- **Supersedes:** D-081 (its talk-before-each-step rhythm; its step list for phase 3 still holds) and the "explain, agree, build" per-step loop of the old AGENTS.md (D-014's one PR per phase stays).
+- **Decision:** A phase now runs: (1) all real choices for the phase, plus the data shapes and interfaces between parts, are talked through with Raghav once, up front (each option: how it works, pros and cons, a lean); (2) the agent builds the whole phase without stopping, committing often; (3) bugs are fixed test-first; (4) one adversarial pass tries to break the diff before the PR, and only findings proven by a run count; (5) one check at the end, CI plus the Gemini review on the phase PR; (6) a teaching brief explains how the parts work and why, one diagram at a time, with links to D-entries. The rule files were rewritten short: `AGENTS.md` (13.0 KB to 5.5 KB), `GEMINI.md` (3.4 KB to 1.9 KB), `PROJECT.md` (9.6 KB to 5.1 KB). Each kept rule says why. Removed: rules CI or lint already enforce, repeats between files, booster words, the per-step sign-off loop, and the phase 1 schedule risk and pivot signal (the extended protocol is done). Raghav approved on 2026-12-08, from an article on lighter agent harnesses and ideas borrowed from the pstack plugin (not installed).
+- **Why:** Stopping after every step made Raghav a gate in the middle of the work, which slowed the build without helping him learn: he still ended up reading code. He learns the design by making the choices up front and reading a brief at the end. Long rule files cost every agent context on every turn, and rules without reasons are hard to apply to new cases.
+- **Rejected:**
+  - Keep the per-step loop (D-081): slow, and the reviews were of code, not design.
+  - Put the workflow in a skill instead of `AGENTS.md` and the project instructions: a skill loads only when invoked, but this rhythm applies to every phase, so it belongs in the always-loaded files.
+  - Install pstack: Raghav wanted its ideas, not the plugin.
+- **Learn:** Put the human where their judgment changes the outcome (the design choices), not at every checkpoint. A rule with its reason survives cases it did not foresee.
