@@ -16,12 +16,7 @@ This brief teaches the design of `interleave record`, one picture at a time. Rea
 
 After phase 1, the trace shows every statement, but not who sent it.
 
-```text
-app ──SQL──> SQL proxy ──> Postgres
-                │
-                └─> trace.jsonl:  BEGIN, SELECT used FROM coupons ..., INSERT ..., COMMIT
-                                  (which web request was that?)
-```
+![The problem: the trace has SQL but no owner](phase3/brief-1-problem.png)
 
 Phase 4 must say "`POST /redeem` reads `coupons`, then writes it". Phases 5 and 6 must send that same request twice. So we need two things: an owner on each statement, and a copy of each request.
 
@@ -29,10 +24,7 @@ Phase 4 must say "`POST /redeem` reads `coupons`, then writes it". Phases 5 and 
 
 `interleave record` puts a second proxy in front of the app, inside the same program (D-076).
 
-```text
-driver ──HTTP :8080──> HTTP proxy ──HTTP :8000──> app ──SQL :6432──> SQL proxy ──> Postgres
-                       └──────────── one program: interleave record ────────────┘
-```
+![The HTTP proxy in front of the app, in the same program](phase3/brief-2-front-door.png)
 
 The HTTP proxy uses hyper (D-078). For each request it:
 
@@ -51,12 +43,7 @@ The HTTP proxy uses hyper (D-078). For each request it:
 
 Now connect the two halves with one number, `current` (an `Arc<AtomicU64>`; D-076).
 
-```text
-            HTTP proxy                         SQL proxy
-take turn ─> id = 7 ─> current = 7 ───────> each statement reads current ─> "request": 7
-answer read ─────────> current = 0
-give back turn
-```
+![The shared number: HTTP side sets it, SQL side reads it](phase3/brief-3-shared-number.png)
 
 - An **atomic** is a number the CPU reads and writes in one step, so two threads can share it with no lock.
 - An **`Arc`** is a shared pointer: both halves hold a handle to the same number.
@@ -64,10 +51,7 @@ give back turn
 
 **The guard and the order (D-096).** A small value, `Serving`, sets `current = 7`, and sets it back to 0 when it is dropped. Rust drops it on every exit path, also when the driver hangs up and hyper cancels the request. It is dropped *before* the turn is given back:
 
-```text
-right:  current = 0  ─> give back turn ─> next request sets current = 8
-wrong:  give back turn ─> next request sets current = 8 ─> old guard sets current = 0  (request 8's SQL loses its tag)
-```
+![Right and wrong order for the guard and the turn](phase3/brief-3b-order.png)
 
 **If we chose otherwise:** two programs matched by timestamps get statements at the edges wrong. Asking the app to send its request id to Postgres needs app code changes, which the project forbids.
 
@@ -83,9 +67,7 @@ Some SQL comes when no request holds the turn: a pool's late `ROLLBACK`, a backg
 
 After each answered request, the HTTP proxy adds an entry and rewrites the file (D-095):
 
-```text
-answer read ─> push {id, method, path, headers, body, status} ─> write scenario.yaml.tmp ─> rename over scenario.yaml
-```
+The steps, in order: answer read, then add `{id, method, path, headers, body, status}` to the list, then write `scenario.yaml.tmp`, then rename it over `scenario.yaml`.
 
 - The **rename** swaps the file in one step, so a reader never sees half a file.
 - A hard kill (a test runner's timeout) loses at most one request.
@@ -93,30 +75,13 @@ answer read ─> push {id, method, path, headers, body, status} ─> write scena
 
 The SQL is **not** copied into the scenario. Phase 4 joins the two files by id (D-090):
 
-```text
-scenario.yaml                              trace.jsonl
-- id: 1                                    {"request":1,"sql":"BEGIN"}
-  method: POST                     <─id─>  {"request":1,"sql":"SELECT used FROM coupons WHERE code = $1"}
-  path: /redeem?code=SAVE10                {"request":1,"sql":"INSERT INTO redemptions (code) VALUES ($1)"}
-  headers:                                 ...
-  - 'host: 127.0.0.1:8080'
-  body: ''
-  status: 200
-```
+![scenario.yaml and trace.jsonl joined by request id](phase3/brief-5-join.png)
 
 Format details: YAML through `yaml_serde`, the maintained fork of the deprecated `serde_yaml` (D-093). Each header is one `"name: value"` line, so order and repeated headers survive and a person can read it (D-097). A body that is not UTF-8 is stored as hex with `body_hex: true` (D-094). Login headers are kept as sent, with a warning (D-092). You add `invariants` by hand; see `examples/vulnshop/scenario.example.yaml`.
 
 ## 6. The whole picture
 
 ![Record mode](phase3/record-mode.png)
-
-```text
-driver ─> HTTP proxy ─(turn)─> app ─> SQL proxy ─> Postgres
-             │  sets current=id   ▲        │ reads current
-             │                    └────────┘
-             ├─> scenario.yaml (after each answer)        trace.jsonl ("request": id or null)
-             └─ 413 too big / 502 app down / hang-up frees the turn
-```
 
 ## 7. How it was checked
 
