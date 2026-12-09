@@ -35,7 +35,7 @@ A new choice found while building: make it, log it, and point it out in the brie
 - Intercept at the Postgres wire protocol, so the app changes only its database port. No app code changes, no ORM plugins.
 - Protocol messages are decoded by hand with length checks (D-039).
 - Test databases only, never production, in code, tests, examples or docs. *Why:* the gate breaks data on purpose.
-- The gate holds a connection only at message boundaries, never inside a pipeline, and always has a release: the second read, a lock wait seen through `pg_blocking_pids`, or a hard timeout. *Why:* otherwise a test hangs.
+- The gate holds a connection only at the start of a batch (after a Query or a Sync), never inside a pipeline, and always has a release: the second copy reaching the same write, a lock wait seen through `pg_blocking_pids`, or a hard timeout. *Why:* otherwise a test hangs.
 - A bug is reported only with proof: the gated result matches neither serial order, or an invariant fails.
 - No TLS in the MVP: the proxy answers `N` to SSLRequest.
 
