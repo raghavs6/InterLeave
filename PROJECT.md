@@ -2,7 +2,7 @@
 
 **One sentence:** a proxy between a web backend and Postgres that finds race bugs and makes each one happen on every run, with no change to the app's code.
 
-Reasons for every choice are in `DECISIONS.md`; agent rules are in `AGENTS.md`.
+Agent rules are in `AGENTS.md`. D-numbers in code and docs refer to the decision log, kept outside the repo.
 
 ## Problem
 

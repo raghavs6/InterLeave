@@ -64,7 +64,6 @@ Point your app's database at port 6432, and send your tests or clicks to port 80
 ## Learn more
 
 - [PROJECT.md](PROJECT.md): what InterLeave is, who it is for, what v1 includes, and the build plan.
-- [DECISIONS.md](DECISIONS.md): every decision we made, why, and the options we did not pick.
 - [AGENTS.md](AGENTS.md): how AI agents work in this repo.
 
 ## Research
