@@ -1,5 +1,5 @@
 use clap::Parser;
-use interleave::{AnalyzeArgs, Cli, Command, ProxyArgs, RecordArgs};
+use interleave::{AnalyzeArgs, AttackArgs, Cli, Command, ProxyArgs, RecordArgs};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -8,6 +8,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Proxy(args) => run_proxy(args).await,
         Command::Record(args) => run_record(args).await,
         Command::Analyze(args) => run_analyze(args),
+        Command::Attack(args) => run_attack(args).await,
+    }
+}
+
+/// Run the SQL proxy with the gate, wait for the app, send each candidate's
+/// pair, print what happened, and stop. SIGINT or SIGTERM stops it early.
+async fn run_attack(args: AttackArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let candidates = interleave::load_candidates(&args.candidates)?;
+    let scenario = interleave::Scenario::load(&args.scenario)
+        .map_err(|e| format!("{}: {e}", args.scenario.display()))?;
+    let signal = shutdown_signal()?;
+    let listener = interleave::bind(args.listen).await?;
+    let (trace, events) = interleave::trace_channel();
+    let writer = interleave::spawn_writer(&args.trace, events)?;
+    let (errors, mut failed) = interleave::error_channel();
+    tokio::spawn(async move {
+        while let Some(e) = failed.recv().await {
+            eprintln!("interleave: conn {} from {}: {}", e.conn, e.peer, e.error);
+        }
+    });
+    let monitor = interleave::Monitor {
+        dsn: args.monitor.clone().unwrap_or_else(|| {
+            format!(
+                "host={} port={} user=postgres dbname=postgres",
+                args.upstream.ip(),
+                args.upstream.port()
+            )
+        }),
+        poll: std::time::Duration::from_millis(args.lock_poll_ms.max(1)),
+    };
+    let gate = interleave::Gate::new(args.hold_timeout, Some(monitor));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let proxy = tokio::spawn(interleave::serve(
+        listener,
+        args.upstream,
+        args.startup_timeout,
+        trace,
+        interleave::CurrentRequest::default(),
+        Some(gate.clone()),
+        errors,
+        async {
+            let _ = stop_rx.await;
+        },
+    ));
+    let config = interleave::AttackConfig {
+        app: args.app,
+        only: args.only,
+        spread: std::time::Duration::from_millis(args.spread_ms),
+        answer_timeout: args.answer_timeout,
+    };
+    let driver = async {
+        interleave::wait_for_app(args.app, args.app_wait).await?;
+        Ok::<_, std::io::Error>(
+            interleave::run_attack(&candidates, &scenario, &gate, &config).await,
+        )
+    };
+    let results = tokio::select! {
+        results = driver => Some(results),
+        () = signal => None,
+    };
+    // Stop the proxy (it closes every connection) and flush the trace.
+    let _ = stop_tx.send(());
+    proxy.await??;
+    let written = writer.await??;
+    eprintln!(
+        "interleave: wrote {} trace lines to {}",
+        written.lines,
+        args.trace.display()
+    );
+    match results {
+        Some(results) => {
+            let text = interleave::attack_summary(&results?, args.hold_timeout);
+            match std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes()) {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+                _ => Ok(()),
+            }
+        }
+        None => Ok(()),
     }
 }
 
