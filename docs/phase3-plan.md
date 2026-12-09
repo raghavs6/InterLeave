@@ -27,38 +27,21 @@ Each step has its own file in [`docs/phase3/`](phase3/): the design before the c
    [ ] = the two halves of `interleave record`, one program (D-076)
 ```
 
-## How we work (D-081)
+## Status
 
-Five steps. Before each step we talk through only that step's decisions: for each option, how it works, its pros and cons, and which is best. Then the step is built, checked and committed.
+Done. How it works, and why: [phase3-brief.md](phase3-brief.md). From D-089 on, the phase's remaining choices were made together once, then built without per-step stops; the step notes below cover steps 1 and 2 only.
 
-## Decisions
-
-| Proposal item | Step | Status |
-|---|---|---|
-| P3-A: one program, shared request number | 3 | D-076 |
-| P3-D: HTTP crates | 2 | D-078: hyper, hyper-util, http-body-util |
-| P3-F: request bodies and scope | 2 | D-079: whole body, 1 MiB, 413; HTTP/1.1 only |
-| (found while building) the turn | 2 | D-080: tokio Mutex, held until the whole answer is read |
-| P3-B: where each request's SQL lives | 3 | Open |
-| P3-C: SQL outside any request | 3 | Open |
-| P3-E: YAML crate | 3 | Open |
-| P3-G: secret headers | 3 | Open |
-
-## The steps
-
-```text
-1. `interleave record` skeleton        -> verify: clap tests; the real binary's `record` runs the SQL proxy,
-                                                  traces 3 statements, and stops cleanly on SIGINT      DONE
-2. HTTP proxy, one request at a time   -> verify: answers pass through unchanged (query, JSON body, chunked
-                                                  body, keep-alive); 413 over the limit; 502 with the app
-                                                  down; 5 requests at once reach the app 1 at a time;
-                                                  vulnshop answers the same through record mode         DONE
-3. Tag SQL + write scenario.yaml       -> verify: record vulnshop's 10 requests; each request's lines equal
-                                                  the D-074 list; scenario has 10 entries, read back equal
-4. Failure paths + vulnshop end to end -> verify: client hangs up, SQL outside a request, Ctrl-C still
-                                                  writes the scenario; driver script, example scenario, README
-5. Phase PR                            -> verify: fmt, clippy, all tests clean; PR lists every D-number
-```
+| Choice | Decision |
+|---|---|
+| One program, shared request number | D-076 |
+| HTTP crates | D-078: hyper, hyper-util, http-body-util |
+| Request bodies | D-079: whole body, 1 MiB, 413 |
+| The turn | D-080: tokio Mutex, held until the whole answer is read |
+| Where each request's SQL lives | D-090: only in the trace, `request` field |
+| SQL outside a request | D-091: `null`, counted |
+| Login headers | D-092: kept, with a warning |
+| YAML crate | D-093: `yaml_serde` |
+| When the scenario is written | D-095: after each request, temp file + rename |
 
 ## Step files
 
