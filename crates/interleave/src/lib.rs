@@ -17,11 +17,18 @@ use tokio::task::JoinSet;
 
 mod decode;
 mod frame;
+mod http;
+mod scenario;
 mod startup;
 mod trace;
 mod track;
 
-pub use trace::{Event, TraceReceiver, TraceSender, channel as trace_channel, spawn_writer};
+pub use http::{HttpConfig, Recorded, serve_http};
+pub use scenario::{Request as ScenarioRequest, Scenario};
+pub use trace::{
+    CurrentRequest, Event, TraceReceiver, TraceSender, Written, channel as trace_channel,
+    spawn_writer,
+};
 pub use track::Run;
 
 use frame::Direction;
@@ -39,6 +46,33 @@ pub struct Cli {
 pub enum Command {
     /// Run a passthrough proxy between the app and Postgres.
     Proxy(ProxyArgs),
+    /// Record mode: an HTTP proxy in front of the app and the SQL proxy behind
+    /// it, in one program. Requests go to the app one at a time.
+    Record(RecordArgs),
+}
+
+/// Flags for `interleave record`. The SQL side takes the same flags as
+/// `interleave proxy`, with the same names and defaults (D-077).
+#[derive(Debug, Args)]
+pub struct RecordArgs {
+    #[command(flatten)]
+    pub sql: ProxyArgs,
+
+    /// Address where the driver (your tests, a script, a browser) sends HTTP requests.
+    #[arg(long, default_value = "127.0.0.1:8080")]
+    pub http_listen: SocketAddr,
+
+    /// Address of your app's HTTP server (plain HTTP/1.1, no TLS).
+    #[arg(long, default_value = "127.0.0.1:8000")]
+    pub app: SocketAddr,
+
+    /// Largest request body to accept, in bytes. A larger one gets 413 (D-079).
+    #[arg(long, default_value = "1048576")]
+    pub max_body: usize,
+
+    /// File for the recorded requests. Replaced on start, rewritten after each request.
+    #[arg(long, default_value = "scenario.yaml")]
+    pub scenario: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -97,7 +131,8 @@ pub async fn bind(listen: SocketAddr) -> io::Result<TcpListener> {
 }
 
 /// Accept app connections on `listener` and relay each one to `upstream`.
-/// Every statement run goes to `trace`; every connection that fails goes to `errors`.
+/// Every statement run goes to `trace`, tagged with the request in `current`
+/// (record mode; it stays 0 under `proxy`). Every connection that fails goes to `errors`.
 /// A client that does not finish the startup phase within `startup_timeout` is closed.
 ///
 /// Runs until `shutdown` finishes. Then it stops accepting, closes every open
@@ -108,6 +143,7 @@ pub async fn serve(
     upstream: SocketAddr,
     startup_timeout: Duration,
     trace: TraceSender,
+    current: CurrentRequest,
     errors: ErrorSender,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
@@ -138,9 +174,11 @@ pub async fn serve(
         next_conn += 1;
         let conn = next_conn;
         let trace = trace.clone();
+        let current = current.clone();
         let errors = errors.clone();
         tasks.spawn(async move {
-            if let Err(error) = relay(client, upstream, startup_timeout, conn, trace).await {
+            if let Err(error) = relay(client, upstream, startup_timeout, conn, trace, current).await
+            {
                 // If nobody listens for errors (a test that does not care), drop it.
                 let _ = errors.send(ConnError { conn, peer, error });
             }
@@ -164,6 +202,7 @@ async fn relay(
     startup_timeout: Duration,
     conn: u64,
     trace: TraceSender,
+    current: CurrentRequest,
 ) -> io::Result<()> {
     // Postgres messages are small and each one waits for an answer, so Nagle's
     // algorithm only adds delay. Postgres sets TCP_NODELAY on its side too.
@@ -192,7 +231,11 @@ async fn relay(
             let to_server = frame::forward_frames(
                 &mut client_read,
                 &mut server_write,
-                Direction::FromApp { conn, trace },
+                Direction::FromApp {
+                    conn,
+                    trace,
+                    current,
+                },
             );
             let to_client =
                 frame::forward_frames(&mut server_read, &mut client_write, Direction::FromServer);
@@ -249,7 +292,9 @@ mod tests {
     #[test]
     fn proxy_uses_defaults() {
         let cli = parse(&["interleave", "proxy"]).expect("no flags is valid");
-        let Command::Proxy(args) = cli.command;
+        let Command::Proxy(args) = cli.command else {
+            panic!("expected the proxy command");
+        };
         assert_eq!(args.listen, "127.0.0.1:6432".parse().unwrap());
         assert_eq!(args.upstream, "127.0.0.1:5432".parse().unwrap());
         assert_eq!(args.trace, PathBuf::from("trace.jsonl"));
@@ -260,7 +305,9 @@ mod tests {
     fn startup_timeout_accepts_fractions_and_rejects_nonsense() {
         let cli =
             parse(&["interleave", "proxy", "--startup-timeout", "0.3"]).expect("0.3 is valid");
-        let Command::Proxy(args) = cli.command;
+        let Command::Proxy(args) = cli.command else {
+            panic!("expected the proxy command");
+        };
         assert_eq!(args.startup_timeout, Duration::from_millis(300));
         for bad in ["0", "-1", "soon", "inf", "NaN"] {
             assert!(
@@ -281,9 +328,75 @@ mod tests {
             "10.0.0.5:5433",
         ])
         .expect("both flags are valid addresses");
-        let Command::Proxy(args) = cli.command;
+        let Command::Proxy(args) = cli.command else {
+            panic!("expected the proxy command");
+        };
         assert_eq!(args.listen, "0.0.0.0:7000".parse().unwrap());
         assert_eq!(args.upstream, "10.0.0.5:5433".parse().unwrap());
+    }
+
+    #[test]
+    fn record_uses_the_proxy_defaults() {
+        let cli = parse(&["interleave", "record"]).expect("no flags is valid");
+        let Command::Record(args) = cli.command else {
+            panic!("expected the record command");
+        };
+        assert_eq!(args.sql.listen, "127.0.0.1:6432".parse().unwrap());
+        assert_eq!(args.sql.upstream, "127.0.0.1:5432".parse().unwrap());
+        assert_eq!(args.sql.trace, PathBuf::from("trace.jsonl"));
+        assert_eq!(args.sql.startup_timeout, Duration::from_secs(60));
+        assert_eq!(args.http_listen, "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(args.app, "127.0.0.1:8000".parse().unwrap());
+        assert_eq!(args.max_body, 1024 * 1024);
+        assert_eq!(args.scenario, PathBuf::from("scenario.yaml"));
+    }
+
+    #[test]
+    fn record_reads_the_http_flags() {
+        let cli = parse(&[
+            "interleave",
+            "record",
+            "--http-listen",
+            "127.0.0.1:9090",
+            "--app",
+            "127.0.0.1:3000",
+            "--max-body",
+            "10",
+            "--scenario",
+            "s.yaml",
+        ])
+        .expect("all flags are valid");
+        let Command::Record(args) = cli.command else {
+            panic!("expected the record command");
+        };
+        assert_eq!(args.http_listen, "127.0.0.1:9090".parse().unwrap());
+        assert_eq!(args.app, "127.0.0.1:3000".parse().unwrap());
+        assert_eq!(args.max_body, 10);
+        assert_eq!(args.scenario, PathBuf::from("s.yaml"));
+    }
+
+    #[test]
+    fn record_reads_the_proxy_flags() {
+        let cli = parse(&[
+            "interleave",
+            "record",
+            "--listen",
+            "0.0.0.0:7000",
+            "--upstream",
+            "10.0.0.5:5433",
+            "--trace",
+            "rec.jsonl",
+            "--startup-timeout",
+            "5",
+        ])
+        .expect("all flags are valid");
+        let Command::Record(args) = cli.command else {
+            panic!("expected the record command");
+        };
+        assert_eq!(args.sql.listen, "0.0.0.0:7000".parse().unwrap());
+        assert_eq!(args.sql.upstream, "10.0.0.5:5433".parse().unwrap());
+        assert_eq!(args.sql.trace, PathBuf::from("rec.jsonl"));
+        assert_eq!(args.sql.startup_timeout, Duration::from_secs(5));
     }
 
     #[test]

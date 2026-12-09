@@ -9,14 +9,19 @@ use std::io;
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::decode;
-use crate::trace::{self, Event, TraceSender};
+use crate::trace::{self, CurrentRequest, Event, TraceSender};
 use crate::track::{Run, Tracker};
 
 /// Which way a frame loop forwards. Only app messages carry SQL (D-040).
 pub enum Direction {
     /// App to Postgres, on the connection with this number (D-043).
     /// Each statement run goes to the tracer through `trace`.
-    FromApp { conn: u64, trace: TraceSender },
+    /// `current` names the record-mode request being served now (D-090).
+    FromApp {
+        conn: u64,
+        trace: TraceSender,
+        current: CurrentRequest,
+    },
     /// Postgres to app.
     FromServer,
 }
@@ -68,7 +73,11 @@ where
             ));
         }
         let body = u64::from(length - 4);
-        if let Direction::FromApp { conn, trace } = &direction
+        if let Direction::FromApp {
+            conn,
+            trace,
+            current,
+        } = &direction
             && decode::is_tracked(header[0])
         {
             if body <= decode::MAX_DECODE_BODY {
@@ -86,12 +95,16 @@ where
                     .await
                     .map_err(|_| io::Error::other("the trace writer has stopped"))?;
                 let run = track(&mut tracker, *conn, header[0], &buf);
+                // Read the tag before forwarding: the request that holds the
+                // turn now is the one that sent this statement (D-076).
+                let request = trace::request_now(current);
                 writer.write_all(&header).await?;
                 writer.write_all(&buf).await?;
                 if let Some(run) = run {
                     permit.send(Event {
                         ts_us: trace::now_us(),
                         conn: *conn,
+                        request,
                         run,
                     });
                 }
@@ -160,7 +173,11 @@ mod tests {
     /// Forward app messages with decoding on, and return the runs sent to the tracer.
     async fn forward_app(input: &[u8], chunk: usize) -> (io::Result<()>, Vec<u8>, Vec<Event>) {
         let (trace, mut events) = trace::channel();
-        let direction = Direction::FromApp { conn: 1, trace };
+        let direction = Direction::FromApp {
+            conn: 1,
+            trace,
+            current: CurrentRequest::default(),
+        };
         let (result, output) = forward_dir(input, chunk, direction).await;
         // forward_dir dropped the sender, so this drains and then ends.
         let mut runs = Vec::new();
@@ -199,12 +216,14 @@ mod tests {
         let filler = Event {
             ts_us: 0,
             conn: 9,
+            request: None,
             run: Run::Query { sql: "x".into() },
         };
         while trace
             .try_send(Event {
                 ts_us: 0,
                 conn: 9,
+                request: None,
                 run: filler.run.clone(),
             })
             .is_ok()
@@ -212,7 +231,11 @@ mod tests {
         let query = frame(b'Q', b"SELECT 1\0");
         let input = query.clone();
         let (mut postgres, proxy_side) = tokio::io::duplex(1024);
-        let direction = Direction::FromApp { conn: 1, trace };
+        let direction = Direction::FromApp {
+            conn: 1,
+            trace,
+            current: CurrentRequest::default(),
+        };
         let task = tokio::spawn(async move {
             let mut reader = BufReader::new(&input[..]);
             let mut writer = proxy_side;

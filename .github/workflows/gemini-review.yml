@@ -78,7 +78,7 @@ jobs:
           # So the three GitHub MCP tools must be listed by their full names (mcp_<server>_<tool>) (D-086).
           settings: |-
             {
-              "model": { "maxSessionTurns": 25 },
+              "model": { "maxSessionTurns": 80 },
               "mcpServers": {
                 "github": {
                   "command": "docker",

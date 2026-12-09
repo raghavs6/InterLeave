@@ -65,16 +65,28 @@ async fn psql(addr: SocketAddr, args: &[&str]) {
     );
 }
 
-/// Start the real `interleave` binary on a free port, run 3 statements through
-/// it, keep one more connection open, send `signal`, and check the result.
+/// Start the real `interleave` binary (`subcommand` is `proxy` or `record`) on a
+/// free port, run 3 statements through it, keep one more connection open, send
+/// `signal`, and check the result.
 #[cfg(unix)]
-async fn signal_flushes_the_whole_trace(signal: &str) {
-    let trace = temp_trace(signal);
+async fn signal_flushes_the_whole_trace(subcommand: &str, signal: &str) {
+    let trace = temp_trace(&format!("{subcommand}-{signal}"));
     let mut proxy = Command::new(env!("CARGO_BIN_EXE_interleave"))
-        .args(["proxy", "--listen", "127.0.0.1:0", "--upstream"])
+        .args([subcommand, "--listen", "127.0.0.1:0", "--upstream"])
         .arg(upstream().to_string())
         .arg("--trace")
         .arg(&trace)
+        // Record mode's HTTP half also needs a free port (D-078).
+        .args(if subcommand == "record" {
+            vec![
+                "--http-listen".into(),
+                "127.0.0.1:0".into(),
+                "--scenario".into(),
+                trace.with_extension("yaml").into_os_string(),
+            ]
+        } else {
+            vec![]
+        })
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -128,6 +140,18 @@ async fn signal_flushes_the_whole_trace(signal: &str) {
         "stderr after the signal: {rest:?}"
     );
 
+    if subcommand == "record" {
+        // psql went straight to the SQL half, so no request was at the app:
+        // 3 untagged statements, and an empty scenario (D-091).
+        assert!(
+            rest.iter()
+                .any(|l| l.starts_with("interleave: 3 of 3 statements came while no request")),
+            "stderr after the signal: {rest:?}"
+        );
+        let scenario = interleave::Scenario::load(&trace.with_extension("yaml")).expect("scenario");
+        let _ = std::fs::remove_file(trace.with_extension("yaml"));
+        assert!(scenario.requests.is_empty());
+    }
     let text = std::fs::read_to_string(&trace).expect("read trace file");
     let _ = std::fs::remove_file(&trace);
     let sql: Vec<String> = text
@@ -143,13 +167,21 @@ async fn signal_flushes_the_whole_trace(signal: &str) {
 #[cfg(unix)]
 #[tokio::test]
 async fn sigterm_flushes_the_whole_trace() {
-    signal_flushes_the_whole_trace("TERM").await;
+    signal_flushes_the_whole_trace("proxy", "TERM").await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn sigint_flushes_the_whole_trace() {
-    signal_flushes_the_whole_trace("INT").await;
+    signal_flushes_the_whole_trace("proxy", "INT").await;
+}
+
+/// Phase 3: `record` runs the same SQL proxy, with the same flags, trace and
+/// clean shutdown (D-077); one signal also stops its HTTP half (D-080).
+#[cfg(unix)]
+#[tokio::test]
+async fn record_runs_the_sql_proxy() {
+    signal_flushes_the_whole_trace("record", "INT").await;
 }
 
 #[tokio::test]
@@ -170,6 +202,7 @@ async fn serve_stops_on_shutdown_with_open_connection() {
         upstream(),
         Duration::from_secs(5),
         sender,
+        interleave::CurrentRequest::default(),
         errors,
         async {
             let _ = stopped.await;
@@ -186,7 +219,7 @@ async fn serve_stops_on_shutdown_with_open_connection() {
         .expect("serve result");
     // serve dropped every trace sender, so the writer ends and reports its count.
     let lines = writer.await.expect("writer task").expect("writer result");
-    assert_eq!(lines, 1);
+    assert_eq!(lines.lines, 1);
     tokio::time::timeout(Duration::from_secs(5), open_conn)
         .await
         .expect("the open connection was closed")
