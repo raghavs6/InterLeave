@@ -201,6 +201,9 @@ fn gate_line(outcome: &Outcome, hold_timeout: Duration) -> String {
         (true, Some(Release::Timeout)) => {
             format!("held the first copy {ms} ms; released by the {hold_timeout:?} timeout")
         }
+        (true, Some(Release::Closed)) => {
+            "held the first copy; its connection closed before any release".into()
+        }
         (true, None) => "held the first copy until the pair ended (no release seen)".into(),
         (false, _) if outcome.pipelined => {
             "not held: the write was inside a batch (pipelined), where the gate never holds".into()
