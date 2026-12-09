@@ -18,12 +18,17 @@ use tokio::task::JoinSet;
 mod decode;
 mod frame;
 mod http;
+mod scenario;
 mod startup;
 mod trace;
 mod track;
 
-pub use http::serve_http;
-pub use trace::{Event, TraceReceiver, TraceSender, channel as trace_channel, spawn_writer};
+pub use http::{HttpConfig, Recorded, serve_http};
+pub use scenario::{Request as ScenarioRequest, Scenario};
+pub use trace::{
+    CurrentRequest, Event, TraceReceiver, TraceSender, Written, channel as trace_channel,
+    spawn_writer,
+};
 pub use track::Run;
 
 use frame::Direction;
@@ -64,6 +69,10 @@ pub struct RecordArgs {
     /// Largest request body to accept, in bytes. A larger one gets 413 (D-079).
     #[arg(long, default_value = "1048576")]
     pub max_body: usize,
+
+    /// File for the recorded requests. Replaced on start, rewritten after each request.
+    #[arg(long, default_value = "scenario.yaml")]
+    pub scenario: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -122,7 +131,8 @@ pub async fn bind(listen: SocketAddr) -> io::Result<TcpListener> {
 }
 
 /// Accept app connections on `listener` and relay each one to `upstream`.
-/// Every statement run goes to `trace`; every connection that fails goes to `errors`.
+/// Every statement run goes to `trace`, tagged with the request in `current`
+/// (record mode; it stays 0 under `proxy`). Every connection that fails goes to `errors`.
 /// A client that does not finish the startup phase within `startup_timeout` is closed.
 ///
 /// Runs until `shutdown` finishes. Then it stops accepting, closes every open
@@ -133,6 +143,7 @@ pub async fn serve(
     upstream: SocketAddr,
     startup_timeout: Duration,
     trace: TraceSender,
+    current: CurrentRequest,
     errors: ErrorSender,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
@@ -163,9 +174,11 @@ pub async fn serve(
         next_conn += 1;
         let conn = next_conn;
         let trace = trace.clone();
+        let current = current.clone();
         let errors = errors.clone();
         tasks.spawn(async move {
-            if let Err(error) = relay(client, upstream, startup_timeout, conn, trace).await {
+            if let Err(error) = relay(client, upstream, startup_timeout, conn, trace, current).await
+            {
                 // If nobody listens for errors (a test that does not care), drop it.
                 let _ = errors.send(ConnError { conn, peer, error });
             }
@@ -189,6 +202,7 @@ async fn relay(
     startup_timeout: Duration,
     conn: u64,
     trace: TraceSender,
+    current: CurrentRequest,
 ) -> io::Result<()> {
     // Postgres messages are small and each one waits for an answer, so Nagle's
     // algorithm only adds delay. Postgres sets TCP_NODELAY on its side too.
@@ -217,7 +231,11 @@ async fn relay(
             let to_server = frame::forward_frames(
                 &mut client_read,
                 &mut server_write,
-                Direction::FromApp { conn, trace },
+                Direction::FromApp {
+                    conn,
+                    trace,
+                    current,
+                },
             );
             let to_client =
                 frame::forward_frames(&mut server_read, &mut client_write, Direction::FromServer);
@@ -330,6 +348,7 @@ mod tests {
         assert_eq!(args.http_listen, "127.0.0.1:8080".parse().unwrap());
         assert_eq!(args.app, "127.0.0.1:8000".parse().unwrap());
         assert_eq!(args.max_body, 1024 * 1024);
+        assert_eq!(args.scenario, PathBuf::from("scenario.yaml"));
     }
 
     #[test]
@@ -343,6 +362,8 @@ mod tests {
             "127.0.0.1:3000",
             "--max-body",
             "10",
+            "--scenario",
+            "s.yaml",
         ])
         .expect("all flags are valid");
         let Command::Record(args) = cli.command else {
@@ -351,6 +372,7 @@ mod tests {
         assert_eq!(args.http_listen, "127.0.0.1:9090".parse().unwrap());
         assert_eq!(args.app, "127.0.0.1:3000".parse().unwrap());
         assert_eq!(args.max_body, 10);
+        assert_eq!(args.scenario, PathBuf::from("s.yaml"));
     }
 
     #[test]

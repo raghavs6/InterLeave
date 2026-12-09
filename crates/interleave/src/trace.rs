@@ -27,7 +27,29 @@ pub struct Event {
     pub ts_us: u64,
     /// Connection number (D-043).
     pub conn: u64,
+    /// The record-mode request that held the turn when the statement was
+    /// forwarded; `None` outside any request and always under `proxy` (D-090, D-091).
+    pub request: Option<u64>,
     pub run: Run,
+}
+
+/// The request being served now, shared by record mode's two halves (D-076).
+/// 0 means "no request". Under `interleave proxy` it stays 0.
+pub type CurrentRequest = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
+/// Read the current request: 0 becomes `None`.
+pub fn request_now(current: &CurrentRequest) -> Option<u64> {
+    match current.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        id => Some(id),
+    }
+}
+
+/// What the writer wrote: all lines, and the lines with no request (D-091).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Written {
+    pub lines: u64,
+    pub untagged: u64,
 }
 
 pub type TraceSender = mpsc::Sender<Event>;
@@ -52,6 +74,7 @@ struct Line<'a> {
     seq: u64,
     ts_us: u64,
     conn: u64,
+    request: Option<u64>,
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     statement: Option<&'a str>,
@@ -61,7 +84,10 @@ struct Line<'a> {
 /// Create (or truncate) the trace file now, so a bad path fails at startup, then
 /// start the writer on Tokio's blocking pool. The writer ends when every sender
 /// is dropped; its result is the number of lines written.
-pub fn spawn_writer(path: &Path, events: TraceReceiver) -> io::Result<JoinHandle<io::Result<u64>>> {
+pub fn spawn_writer(
+    path: &Path,
+    events: TraceReceiver,
+) -> io::Result<JoinHandle<io::Result<Written>>> {
     let file = File::create(path)?;
     Ok(tokio::task::spawn_blocking(move || {
         write_lines(file, events)
@@ -70,9 +96,10 @@ pub fn spawn_writer(path: &Path, events: TraceReceiver) -> io::Result<JoinHandle
 
 /// The writer loop: number each event, write it as one JSON line, and flush
 /// whenever no more events are waiting (D-048).
-fn write_lines(file: File, mut events: TraceReceiver) -> io::Result<u64> {
+fn write_lines(file: File, mut events: TraceReceiver) -> io::Result<Written> {
     let mut out = BufWriter::new(file);
     let mut seq = 0;
+    let mut untagged = 0;
     loop {
         let event = match events.try_recv() {
             Ok(event) => event,
@@ -87,6 +114,9 @@ fn write_lines(file: File, mut events: TraceReceiver) -> io::Result<u64> {
             Err(TryRecvError::Disconnected) => break,
         };
         seq += 1;
+        if event.request.is_none() {
+            untagged += 1;
+        }
         let (kind, statement, sql) = match &event.run {
             Run::Query { sql } => ("query", None, sql.as_str()),
             Run::Execute { statement, sql } => ("execute", Some(statement.as_str()), sql.as_str()),
@@ -95,6 +125,7 @@ fn write_lines(file: File, mut events: TraceReceiver) -> io::Result<u64> {
             seq,
             ts_us: event.ts_us,
             conn: event.conn,
+            request: event.request,
             kind,
             statement,
             sql,
@@ -103,7 +134,10 @@ fn write_lines(file: File, mut events: TraceReceiver) -> io::Result<u64> {
         out.write_all(b"\n")?;
     }
     out.flush()?;
-    Ok(seq)
+    Ok(Written {
+        lines: seq,
+        untagged,
+    })
 }
 
 #[cfg(test)]
@@ -135,6 +169,8 @@ mod tests {
             let event = Event {
                 ts_us: 1000 + i as u64,
                 conn: 7,
+                // The 2nd statement came while request 4 held the turn.
+                request: (i == 1).then_some(4),
                 run,
             };
             tx.send(event).await.expect("writer is running");
@@ -144,7 +180,13 @@ mod tests {
             .await
             .expect("writer task ran")
             .expect("writer had no I/O error");
-        assert_eq!(written, 3);
+        assert_eq!(
+            written,
+            Written {
+                lines: 3,
+                untagged: 2
+            }
+        );
 
         let text = std::fs::read_to_string(&path).expect("read trace file");
         std::fs::remove_file(&path).ok();
@@ -155,11 +197,12 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(
             lines[0],
-            serde_json::json!({"seq": 1, "ts_us": 1000, "conn": 7, "kind": "query", "sql": "SELECT 1"})
+            serde_json::json!({"seq": 1, "ts_us": 1000, "conn": 7, "request": null,
+                "kind": "query", "sql": "SELECT 1"})
         );
         assert_eq!(
             lines[1],
-            serde_json::json!({"seq": 2, "ts_us": 1001, "conn": 7, "kind": "execute",
+            serde_json::json!({"seq": 2, "ts_us": 1001, "conn": 7, "request": 4, "kind": "execute",
                 "statement": "P_1", "sql": "SELECT \"used\" FROM coupons\nWHERE code = 'SAVE10'"})
         );
         assert_eq!(lines[2]["sql"], "SELECT 'é'");
