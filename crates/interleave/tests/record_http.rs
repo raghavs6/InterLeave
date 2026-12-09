@@ -49,6 +49,10 @@ async fn echo(
     if parts.uri.path() == "/slow" {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    if parts.uri.path() == "/stuck" {
+        // An app that never answers this request.
+        std::future::pending::<()>().await;
+    }
     let body = body
         .collect()
         .await
@@ -455,4 +459,29 @@ async fn a_scenario_path_that_cannot_be_written_fails_at_start() {
     )
     .await;
     assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn an_app_that_never_answers_does_not_block_the_next_request_forever() {
+    let (app, seen) = start_app().await;
+    let running = start_proxy(app, &seen, 1024).await;
+    // The driver gives up on a stuck request and hangs up.
+    let mut stream = TcpStream::connect(running.addr).await.expect("connect");
+    stream
+        .write_all(b"GET /stuck HTTP/1.1\r\nHost: shop.test\r\n\r\n")
+        .await
+        .expect("send");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(stream);
+    let (status, _, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(
+            running.addr,
+            b"GET /after HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n",
+        ),
+    )
+    .await
+    .expect("the next request is not stuck behind the abandoned one");
+    assert_eq!(status, 200);
+    running.finish().await;
 }
