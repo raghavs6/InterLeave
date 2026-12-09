@@ -269,10 +269,14 @@ async fn a_body_over_the_limit_gets_413_and_never_reaches_the_app() {
 
 #[tokio::test]
 async fn an_app_that_is_down_gives_502_and_frees_the_turn() {
-    // Bind a port, then close it, so nothing listens there.
-    let gone = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    // Bind a port but never listen on it: a connection is refused, and no
+    // other socket can take the port while `gone` lives. (Binding, then
+    // closing, let the next bind, such as the proxy's own, get the same
+    // port; the proxy then forwarded to itself and hung. Seen on CI.)
+    let gone = tokio::net::TcpSocket::new_v4().expect("socket");
+    gone.bind("127.0.0.1:0".parse().expect("valid literal address"))
+        .expect("bind");
     let gone_addr = gone.local_addr().expect("address");
-    drop(gone);
     let running = start_proxy(gone_addr, &Seen::default(), 1024).await;
     let proxy = running.addr;
     for _ in 0..2 {
