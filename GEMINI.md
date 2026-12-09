@@ -24,7 +24,6 @@ InterLeave is a Rust proxy between a web app and Postgres (wire protocol). The t
 
 **Tests and project rules**
 - Mocks instead of real Postgres and real drivers; real sleeps in timing unit tests; a test that passes without checking what it names; new behavior with no test.
-- A new crate or a changed decision without a `DECISIONS.md` entry; an old entry rewritten.
 - Hard-coded ports, timeouts or paths; new `unsafe`; anything that could point at a production database.
 
 ## Do not comment on

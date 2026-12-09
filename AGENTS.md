@@ -4,7 +4,7 @@ Rules for AI agents in this repo. Each rule says why it exists. If a rule is wro
 
 ## The project
 
-InterLeave is a Rust proxy between a web app and Postgres. It records each SQL statement, finds "read, then write" patterns, and holds one transaction after its read until a second one also reads, so a race bug happens on every run. It is an open-source tool, not a research project. The brief is `PROJECT.md`; every decision and its reasons are in `DECISIONS.md`.
+InterLeave is a Rust proxy between a web app and Postgres. It records each SQL statement, finds "read, then write" patterns, and holds one transaction after its read until a second one also reads, so a race bug happens on every run. It is an open-source tool, not a research project. The brief is `PROJECT.md`; every decision and its reasons are in the decision log (below).
 
 ## Who you work with
 
@@ -25,7 +25,7 @@ A new choice found while building: make it, log it, and point it out in the brie
 
 ## Records
 
-- **Log every decision in `DECISIONS.md`** with the template at its top, in the same PR as the work. A decision is any choice between real options (crate, format, protocol detail, test method, scope cut). Never rewrite an entry; add one that says "Supersedes D-NNN" and change only the old one's status line. *Why:* it is how Raghav looks back and learns.
+- **Log every decision in the decision log**, `DECISIONS.md` in the project files (`/mnt/project-files/DECISIONS.md`), not in the repo (D-098). Use the template at its top, and write the entry when the work is done. A decision is any choice between real options (crate, format, protocol detail, test method, scope cut). Never rewrite an entry; add one that says "Supersedes D-NNN" and change only the old one's status line. *Why:* it is how Raghav looks back and learns.
 - **Every commit ends with** `Co-Authored-By: Raghav <206020275+raghavs6@users.noreply.github.com>` (D-015).
 - If a decision changes a fact in `PROJECT.md` or a rule here, update that file in the same PR.
 
@@ -58,4 +58,4 @@ A new choice found while building: make it, log it, and point it out in the brie
 
 ## Where things live
 
-`PROJECT.md` (brief), `DECISIONS.md` (decision log), `docs/` (per-phase plans, step notes, briefs, benchmarks), `examples/vulnshop/` (the racy test app), `GEMINI.md` (what the PR reviewer checks).
+`PROJECT.md` (brief), the decision log (project files, not git), `docs/` (per-phase plans, step notes, briefs, benchmarks), `examples/vulnshop/` (the racy test app), `GEMINI.md` (what the PR reviewer checks).
