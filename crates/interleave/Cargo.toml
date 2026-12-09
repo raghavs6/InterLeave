@@ -7,6 +7,8 @@ description = "Finds race bugs in Postgres-backed web apps and makes them happen
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
+# The real Postgres parser, for the analyzer (D-103): tables read and written, fingerprints.
+pg_query = "18.1"
 # Record mode's HTTP proxy (D-078): server side and the client to the app.
 http-body-util = "0.1"
 hyper = { version = "1.13", features = ["http1", "server", "client"] }

@@ -1,5 +1,5 @@
 use clap::Parser;
-use interleave::{Cli, Command, ProxyArgs, RecordArgs};
+use interleave::{AnalyzeArgs, Cli, Command, ProxyArgs, RecordArgs};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -7,6 +7,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Command::Proxy(args) => run_proxy(args).await,
         Command::Record(args) => run_record(args).await,
+        Command::Analyze(args) => run_analyze(args),
+    }
+}
+
+/// Read the recorded files, write the candidates, print a summary. Exit 0
+/// even with candidates: a candidate is a suspect, not a proven bug (D-108).
+fn run_analyze(args: AnalyzeArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let found = interleave::analyze_files(&args.trace, &args.scenario, &args.out)?;
+    eprintln!("interleave: wrote {}", args.out.display());
+    // `print!` panics when stdout is closed (`interleave analyze | head`).
+    // A reader that stopped reading is not an error: the file is written.
+    let summary = interleave::summary(&found);
+    match std::io::Write::write_all(&mut std::io::stdout(), summary.as_bytes()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
     }
 }
 

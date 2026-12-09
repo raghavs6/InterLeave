@@ -599,3 +599,165 @@ async fn record_tags_every_statement_and_writes_the_scenario() {
         .collect();
     assert_eq!(got, want);
 }
+
+/// Phase 4, end to end with the real binary: `interleave record` records
+/// vulnshop's 10 requests into real files, then `interleave analyze` reads
+/// them. Every planted bug is a candidate, `/transfer_safe` (no read) is
+/// not, and the other safe twins carry their protection label (D-102..D-110).
+#[cfg(unix)]
+#[tokio::test]
+async fn analyze_finds_every_planted_bug_in_a_recording() {
+    use tokio::io::AsyncBufReadExt;
+
+    fresh_db("vulnshop_test_analyze").await;
+    let dir = std::env::temp_dir().join(format!("interleave-analyze-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make temp dir");
+    let (trace, scenario, out) = (
+        dir.join("trace.jsonl"),
+        dir.join("scenario.yaml"),
+        dir.join("candidates.json"),
+    );
+    let (http_port, app_port) = (free_port(), free_port());
+    let mut record = Command::new(env!("CARGO_BIN_EXE_interleave"))
+        .args(["record", "--listen", "127.0.0.1:0", "--upstream"])
+        .arg(upstream().to_string())
+        .arg("--trace")
+        .arg(&trace)
+        .args(["--http-listen", &format!("127.0.0.1:{http_port}")])
+        .args(["--app", &format!("127.0.0.1:{app_port}")])
+        .arg("--scenario")
+        .arg(&scenario)
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start interleave record");
+    let mut stderr =
+        tokio::io::BufReader::new(record.stderr.take().expect("stderr is piped")).lines();
+    // It prints "interleave: listening on ADDR, upstream ..." once bound.
+    let sql: SocketAddr = loop {
+        let line = tokio::time::timeout(Duration::from_secs(5), stderr.next_line())
+            .await
+            .expect("record started in time")
+            .expect("read stderr")
+            .expect("record printed its address before it exited");
+        if let Some(rest) = line.strip_prefix("interleave: listening on ") {
+            break rest
+                .split(',')
+                .next()
+                .expect("has a first part")
+                .parse()
+                .expect("address");
+        }
+    };
+    // Keep reading stderr so the pipe never fills.
+    tokio::spawn(async move { while let Ok(Some(_)) = stderr.next_line().await {} });
+    let _app = wait_until_ready(
+        start_app(sql, app_port, Some("vulnshop_test_analyze")),
+        app_port,
+    )
+    .await;
+
+    for (path, want_status, _, _) in endpoint_cases() {
+        let (status, body) = http(http_port, "POST", path).await.expect("answer");
+        assert_eq!(status, want_status, "{path}: {body}");
+    }
+    let pid = record.id().expect("record is running").to_string();
+    let kill = Command::new("kill")
+        .args(["-INT", &pid])
+        .status()
+        .await
+        .expect("run kill");
+    assert!(kill.success());
+    let status = tokio::time::timeout(Duration::from_secs(5), record.wait())
+        .await
+        .expect("record stopped within 5 s")
+        .expect("wait for record");
+    assert!(status.success(), "record exit status: {status}");
+
+    let analyze = Command::new(env!("CARGO_BIN_EXE_interleave"))
+        .arg("analyze")
+        .arg("--trace")
+        .arg(&trace)
+        .arg("--scenario")
+        .arg(&scenario)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .await
+        .expect("run interleave analyze");
+    let stdout = String::from_utf8_lossy(&analyze.stdout);
+    assert!(
+        analyze.status.success(),
+        "analyze failed: {}",
+        String::from_utf8_lossy(&analyze.stderr)
+    );
+    let found: interleave::Candidates =
+        serde_json::from_str(&std::fs::read_to_string(&out).expect("read candidates.json"))
+            .expect("candidates.json parses");
+    std::fs::remove_dir_all(&dir).ok();
+
+    let got: Vec<_> = found
+        .candidates
+        .iter()
+        .map(|c| {
+            let labels = serde_json::to_value(&c.protection).expect("labels serialize");
+            (
+                c.request,
+                c.path.as_str(),
+                c.table.as_str(),
+                labels.to_string(),
+                c.gateable,
+            )
+        })
+        .collect();
+    let want = vec![
+        (1, "/redeem?code=SAVE10", "coupons", "[]".to_string(), true),
+        (3, "/redeem_safe?code=SAFE10", "coupons", "[]".into(), true),
+        (4, "/buy?product=1", "products", "[]".into(), true),
+        (
+            5,
+            "/buy_safe?product=2",
+            "products",
+            r#"["for_update"]"#.into(),
+            true,
+        ),
+        (
+            6,
+            "/transfer?src=1&dst=2&amount=60",
+            "accounts",
+            "[]".into(),
+            true,
+        ),
+        (8, "/oncall/leave?doctor=1", "doctors", "[]".into(), true),
+        (
+            9,
+            "/oncall/leave_safe?doctor=3",
+            "doctors",
+            r#"["serializable"]"#.into(),
+            true,
+        ),
+    ];
+    assert_eq!(got, want, "summary:\n{stdout}");
+    // The hold points: right after each request's read of the table.
+    let holds: Vec<_> = found
+        .candidates
+        .iter()
+        .map(|c| c.read.sql.as_str())
+        .collect();
+    assert_eq!(
+        holds,
+        [
+            "SELECT used FROM coupons WHERE code = $1",
+            "SELECT used FROM coupons WHERE code = $1",
+            "SELECT stock FROM products WHERE id = $1",
+            "SELECT stock FROM products WHERE id = $1 FOR UPDATE",
+            "SELECT balance FROM accounts WHERE id = $1",
+            "SELECT count(*) FROM doctors WHERE shift = $1 AND on_call",
+            "SELECT count(*) FROM doctors WHERE shift = $1 AND on_call",
+        ]
+    );
+    // The app's readiness checks ran before any request: untagged, counted.
+    assert!(found.skipped.untagged > 0);
+    assert_eq!(found.skipped.no_scenario, Vec::<u64>::new());
+    assert_eq!(found.skipped.unparsed.len(), 0);
+}
