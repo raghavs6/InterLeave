@@ -18,14 +18,18 @@ use tokio::task::JoinSet;
 mod analyze;
 mod decode;
 mod frame;
+mod gate;
 mod http;
+mod locks;
 mod scenario;
 mod startup;
 mod trace;
 mod track;
 
 pub use analyze::{Candidates, analyze, analyze_files, load_trace, summary};
+pub use gate::{BackendPid, Gate, HoldPoint, Outcome, Release};
 pub use http::{HttpConfig, Recorded, serve_http};
+pub use locks::Monitor;
 pub use scenario::{Request as ScenarioRequest, Scenario};
 pub use trace::{
     CurrentRequest, Event, TraceReceiver, TraceSender, Written, channel as trace_channel,
@@ -154,18 +158,23 @@ pub async fn bind(listen: SocketAddr) -> io::Result<TcpListener> {
 
 /// Accept app connections on `listener` and relay each one to `upstream`.
 /// Every statement run goes to `trace`, tagged with the request in `current`
-/// (record mode; it stays 0 under `proxy`). Every connection that fails goes to `errors`.
+/// (record mode; it stays 0 under `proxy`). Under `attack`, `gate` can hold a
+/// connection (D-111). Every connection that fails goes to `errors`.
 /// A client that does not finish the startup phase within `startup_timeout` is closed.
 ///
 /// Runs until `shutdown` finishes. Then it stops accepting, closes every open
 /// connection, and returns once all connection tasks have ended (D-060). At that
 /// point this function has dropped every clone of `trace` it made.
+// One more argument than clippy's limit of 7. The callers are `main.rs` and
+// the tests, and each passes plain values, so a flat list reads best.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: TcpListener,
     upstream: SocketAddr,
     startup_timeout: Duration,
     trace: TraceSender,
     current: CurrentRequest,
+    gate: Option<Gate>,
     errors: ErrorSender,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
@@ -197,10 +206,16 @@ pub async fn serve(
         let conn = next_conn;
         let trace = trace.clone();
         let current = current.clone();
+        let gate = gate.clone();
         let errors = errors.clone();
         tasks.spawn(async move {
-            if let Err(error) = relay(client, upstream, startup_timeout, conn, trace, current).await
-            {
+            let taps = Taps {
+                conn,
+                trace,
+                current,
+                gate,
+            };
+            if let Err(error) = relay(client, upstream, startup_timeout, taps).await {
                 // If nobody listens for errors (a test that does not care), drop it.
                 let _ = errors.send(ConnError { conn, peer, error });
             }
@@ -218,14 +233,26 @@ pub async fn serve(
 
 /// Handle the startup phase, then open one upstream connection for this client
 /// and forward whole messages both ways until both sides close.
+/// What a connection reports to and asks of the rest of the proxy.
+struct Taps {
+    conn: u64,
+    trace: TraceSender,
+    current: CurrentRequest,
+    gate: Option<Gate>,
+}
+
 async fn relay(
     mut client: TcpStream,
     upstream: SocketAddr,
     startup_timeout: Duration,
-    conn: u64,
-    trace: TraceSender,
-    current: CurrentRequest,
+    taps: Taps,
 ) -> io::Result<()> {
+    let Taps {
+        conn,
+        trace,
+        current,
+        gate,
+    } = taps;
     // Postgres messages are small and each one waits for an answer, so Nagle's
     // algorithm only adds delay. Postgres sets TCP_NODELAY on its side too.
     client.set_nodelay(true)?;
@@ -245,6 +272,9 @@ async fn relay(
     match first {
         FirstMessage::Startup(bytes) => {
             server.write_all(&bytes).await?;
+            // The backend pid, from BackendKeyData: the server loop writes it,
+            // the app loop reads it for the lock watcher (D-115).
+            let pid = BackendPid::default();
             // Two frame loops, one per direction, in this one task (D-037).
             let (client_read, mut client_write) = client.split();
             let (server_read, mut server_write) = server.split();
@@ -257,10 +287,15 @@ async fn relay(
                     conn,
                     trace,
                     current,
+                    gate,
+                    pid: pid.clone(),
                 },
             );
-            let to_client =
-                frame::forward_frames(&mut server_read, &mut client_write, Direction::FromServer);
+            let to_client = frame::forward_frames(
+                &mut server_read,
+                &mut client_write,
+                Direction::FromServer { pid },
+            );
             tokio::pin!(to_server, to_client);
             // How the two directions end (D-057):
             tokio::select! {

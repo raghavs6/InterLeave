@@ -16,6 +16,14 @@ pub enum Run {
     Execute { statement: String, sql: String },
 }
 
+impl Run {
+    pub fn sql(&self) -> &str {
+        match self {
+            Run::Query { sql } | Run::Execute { sql, .. } => sql,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Tracker {
     /// Prepared statement name -> SQL. "" is the unnamed statement.
@@ -25,6 +33,18 @@ pub struct Tracker {
 }
 
 impl Tracker {
+    /// The SQL that a message at the start of a batch is about to run: a
+    /// Query's or Parse's text, or the statement a Bind names (D-112).
+    pub fn sql_ahead<'a>(&'a self, message: &'a AppMessage) -> Option<&'a str> {
+        match message {
+            AppMessage::Query { sql } | AppMessage::Parse { sql, .. } => Some(sql),
+            AppMessage::Bind { statement, .. } => {
+                self.statements.get(statement).map(String::as_str)
+            }
+            AppMessage::Execute { .. } => None,
+        }
+    }
+
     /// Update the tables for one decoded message. Returns `Some` when a statement
     /// runs: `Ok` with the run, or `Err` with a note when the name is unknown.
     pub fn apply(&mut self, message: AppMessage) -> Option<Result<Run, String>> {
@@ -105,6 +125,35 @@ mod tests {
             portal: portal.into(),
         })
         .expect("Execute always reports")
+    }
+
+    #[test]
+    fn sql_ahead_names_what_a_batch_will_run() {
+        let mut t = Tracker::default();
+        let query = AppMessage::Query {
+            sql: "SELECT 1".into(),
+        };
+        assert_eq!(t.sql_ahead(&query), Some("SELECT 1"));
+        let prep = AppMessage::Parse {
+            name: "".into(),
+            sql: "UPDATE t SET a = $1".into(),
+        };
+        assert_eq!(t.sql_ahead(&prep), Some("UPDATE t SET a = $1"));
+        parse(&mut t, "s1", "UPDATE t SET a = $1");
+        let bind = AppMessage::Bind {
+            portal: "".into(),
+            statement: "s1".into(),
+        };
+        assert_eq!(t.sql_ahead(&bind), Some("UPDATE t SET a = $1"));
+        let unknown = AppMessage::Bind {
+            portal: "".into(),
+            statement: "nope".into(),
+        };
+        assert_eq!(t.sql_ahead(&unknown), None);
+        assert_eq!(
+            t.sql_ahead(&AppMessage::Execute { portal: "".into() }),
+            None
+        );
     }
 
     fn ran(statement: &str, sql: &str) -> Result<Run, String> {

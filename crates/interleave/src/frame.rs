@@ -9,6 +9,8 @@ use std::io;
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::decode;
+use crate::gate::{self, Arrival, BackendPid, Gate};
+use crate::locks;
 use crate::trace::{self, CurrentRequest, Event, TraceSender};
 use crate::track::{Run, Tracker};
 
@@ -17,14 +19,22 @@ pub enum Direction {
     /// App to Postgres, on the connection with this number (D-043).
     /// Each statement run goes to the tracer through `trace`.
     /// `current` names the record-mode request being served now (D-090).
+    /// `gate` is set only under `interleave attack` (D-111); `pid` is this
+    /// connection's backend pid, for the lock watcher (D-115).
     FromApp {
         conn: u64,
         trace: TraceSender,
         current: CurrentRequest,
+        gate: Option<Gate>,
+        pid: BackendPid,
     },
-    /// Postgres to app.
-    FromServer,
+    /// Postgres to app. The backend pid from BackendKeyData goes to `pid`.
+    FromServer { pid: BackendPid },
 }
+
+/// Largest BackendKeyData body we read whole: a 4-byte pid and a key of at
+/// most 256 bytes (protocol 3.2). A bigger one is forwarded unread.
+const MAX_KEY_DATA_BODY: u64 = 4 + 256;
 
 /// Forward whole messages from `reader` to `writer`, unchanged, until `reader` ends.
 ///
@@ -48,6 +58,9 @@ where
 {
     let mut header = [0u8; 5];
     let mut tracker = Tracker::default();
+    // The next app message starts a batch: nothing was sent yet, or the last
+    // message was a Query or a Sync. The gate holds only here (D-116).
+    let mut batch_start = true;
     loop {
         // A stream that ends before a new message starts is a clean close.
         // A reset there is one too: the peer left between messages, and only
@@ -73,17 +86,45 @@ where
             ));
         }
         let body = u64::from(length - 4);
+        if let Direction::FromServer { pid } = &direction
+            && header[0] == decode::BACKEND_KEY_DATA
+            && body <= MAX_KEY_DATA_BODY
+        {
+            // Capped just above, so this allocation is small.
+            let mut buf = vec![0u8; body as usize];
+            reader.read_exact(&mut buf).await?;
+            if let Some(found) = decode::backend_pid(&buf) {
+                pid.store(found, std::sync::atomic::Ordering::SeqCst);
+            }
+            writer.write_all(&header).await?;
+            writer.write_all(&buf).await?;
+            continue;
+        }
         if let Direction::FromApp {
             conn,
             trace,
             current,
+            gate,
+            pid,
         } = &direction
             && decode::is_tracked(header[0])
         {
+            let starts_batch = std::mem::replace(&mut batch_start, header[0] == decode::QUERY);
             if body <= decode::MAX_DECODE_BODY {
                 // Capped at 16 MiB just above, so this allocation is bounded.
                 let mut buf = vec![0u8; body as usize];
                 reader.read_exact(&mut buf).await?;
+                let message = decode::decode(header[0], &buf);
+                // Hold here, before anything of this batch is forwarded, if this
+                // connection is the first copy to reach the hold point (D-111).
+                if let (Some(gate), true, Ok(message)) = (gate, starts_batch, &message)
+                    && let Some(sql) = tracker.sql_ahead(message)
+                    && let Arrival::Wait(waiter) = gate.arrive(*conn, sql)
+                {
+                    let lock_wait =
+                        locks::someone_waits_on(gate.monitor.clone(), gate::pid_of(pid));
+                    gate.wait(waiter, lock_wait).await;
+                }
                 // Reserve the trace line's place before forwarding, so no `.await`
                 // sits between "forwarded" and "line queued". An abort at shutdown
                 // can then never forward a statement without its line (D-061).
@@ -94,13 +135,16 @@ where
                     .reserve()
                     .await
                     .map_err(|_| io::Error::other("the trace writer has stopped"))?;
-                let run = track(&mut tracker, *conn, header[0], &buf);
+                let run = track(&mut tracker, *conn, header[0], message);
                 // Read the tag before forwarding: the request that holds the
                 // turn now is the one that sent this statement (D-076).
                 let request = trace::request_now(current);
                 writer.write_all(&header).await?;
                 writer.write_all(&buf).await?;
                 if let Some(run) = run {
+                    if let Some(gate) = gate {
+                        gate.ran(*conn, run.sql());
+                    }
                     permit.send(Event {
                         ts_us: trace::now_us(),
                         conn: *conn,
@@ -115,6 +159,11 @@ where
                 header[0] as char
             );
             tracker.forget(header[0]);
+        }
+        if let Direction::FromApp { .. } = &direction
+            && !decode::is_tracked(header[0])
+        {
+            batch_start = header[0] == decode::SYNC;
         }
         // Each message goes out at once, without an output buffer (D-036).
         writer.write_all(&header).await?;
@@ -131,8 +180,13 @@ where
 
 /// Decode one app message, update the tracker, and return the statement run
 /// it starts, if any. Notes stay on stderr (D-051).
-fn track(tracker: &mut Tracker, conn: u64, kind: u8, body: &[u8]) -> Option<Run> {
-    let run = match decode::decode(kind, body) {
+fn track(
+    tracker: &mut Tracker,
+    conn: u64,
+    kind: u8,
+    message: Result<decode::AppMessage, String>,
+) -> Option<Run> {
+    let run = match message {
         Ok(message) => tracker.apply(message),
         Err(e) => {
             // A message we cannot read is still forwarded; Postgres judges it (D-042).
@@ -167,7 +221,14 @@ mod tests {
     /// Forward `input` through a reader that returns at most `chunk` bytes per read,
     /// so headers and bodies are cut at odd places.
     async fn forward(input: &[u8], chunk: usize) -> (io::Result<()>, Vec<u8>) {
-        forward_dir(input, chunk, Direction::FromServer).await
+        forward_dir(
+            input,
+            chunk,
+            Direction::FromServer {
+                pid: BackendPid::default(),
+            },
+        )
+        .await
     }
 
     /// Forward app messages with decoding on, and return the runs sent to the tracer.
@@ -177,6 +238,8 @@ mod tests {
             conn: 1,
             trace,
             current: CurrentRequest::default(),
+            gate: None,
+            pid: BackendPid::default(),
         };
         let (result, output) = forward_dir(input, chunk, direction).await;
         // forward_dir dropped the sender, so this drains and then ends.
@@ -204,7 +267,14 @@ mod tests {
     async fn forward_then_reset(input: &[u8]) -> (io::Result<()>, Vec<u8>) {
         let mut reader = BufReader::new(input.chain(Reset));
         let mut output = Vec::new();
-        let result = forward_frames(&mut reader, &mut output, Direction::FromServer).await;
+        let result = forward_frames(
+            &mut reader,
+            &mut output,
+            Direction::FromServer {
+                pid: BackendPid::default(),
+            },
+        )
+        .await;
         (result, output)
     }
 
@@ -235,6 +305,8 @@ mod tests {
             conn: 1,
             trace,
             current: CurrentRequest::default(),
+            gate: None,
+            pid: BackendPid::default(),
         };
         let task = tokio::spawn(async move {
             let mut reader = BufReader::new(&input[..]);
@@ -416,5 +488,119 @@ mod tests {
         input.truncate(input.len() - 3);
         let (result, _, _) = forward_app(&input, 8).await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use crate::gate::{HoldPoint, Release};
+    use std::time::Duration;
+    use tokio::io::BufReader;
+
+    const READ: &str = "SELECT used FROM coupons WHERE code = $1";
+    const WRITE: &str = "UPDATE coupons SET used = true WHERE code = $1";
+
+    fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(body.len() + 4).expect("small");
+        let mut out = vec![kind];
+        out.extend_from_slice(&length.to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn cstr(text: &str) -> Vec<u8> {
+        let mut b = text.as_bytes().to_vec();
+        b.push(0);
+        b
+    }
+
+    /// One extended-protocol statement: Parse, Bind, Execute (no Sync).
+    fn statement(sql: &str) -> Vec<u8> {
+        let mut parse = cstr("");
+        parse.extend(cstr(sql));
+        parse.extend(0i16.to_be_bytes());
+        let mut bind = cstr("");
+        bind.extend(cstr(""));
+        bind.extend([0, 0, 0, 0, 0, 0]); // no formats, no values, no result formats
+        let mut execute = cstr("");
+        execute.extend(0i32.to_be_bytes());
+        let mut out = frame(b'P', &parse);
+        out.extend(frame(b'B', &bind));
+        out.extend(frame(b'E', &execute));
+        out
+    }
+
+    fn sync() -> Vec<u8> {
+        frame(b'S', &[])
+    }
+
+    /// Forward `input` as connection 1 with `gate`; return when it finished.
+    async fn run(input: Vec<u8>, gate: &Gate) -> Duration {
+        let (trace, mut events) = trace::channel();
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
+        let direction = Direction::FromApp {
+            conn: 1,
+            trace,
+            current: CurrentRequest::default(),
+            gate: Some(gate.clone()),
+            pid: BackendPid::default(),
+        };
+        let start = tokio::time::Instant::now();
+        let mut reader = BufReader::new(&input[..]);
+        let mut output = Vec::new();
+        forward_frames(&mut reader, &mut output, direction)
+            .await
+            .expect("forwarded");
+        assert_eq!(output, input, "every byte forwarded unchanged");
+        start.elapsed()
+    }
+
+    fn armed() -> Gate {
+        let gate = Gate::new(Duration::from_secs(3), None);
+        gate.arm(HoldPoint {
+            sql: WRITE.into(),
+            occurrence: 1,
+        });
+        gate
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_at_a_batch_start_is_held_until_the_timeout() {
+        let gate = armed();
+        let mut input = statement(READ);
+        input.extend(sync());
+        input.extend(statement(WRITE));
+        input.extend(sync());
+        // Alone, nobody else arrives and no lock watcher runs: the timeout releases.
+        assert_eq!(run(input, &gate).await, Duration::from_secs(3));
+        let outcome = gate.disarm();
+        assert_eq!(outcome.release, Some(Release::Timeout));
+        assert!(!outcome.pipelined);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_simple_query_write_is_held_too() {
+        let gate = Gate::new(Duration::from_secs(3), None);
+        gate.arm(HoldPoint {
+            sql: "UPDATE t SET a = 1".into(),
+            occurrence: 1,
+        });
+        let mut input = frame(b'Q', &cstr("SELECT a FROM t"));
+        input.extend(frame(b'Q', &cstr("UPDATE t SET a = 1")));
+        assert_eq!(run(input, &gate).await, Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_inside_a_batch_is_never_held() {
+        let gate = armed();
+        // Read and write pipelined before one Sync: holding between them would
+        // hold inside a pipeline (AGENTS.md).
+        let mut input = statement(READ);
+        input.extend(statement(WRITE));
+        input.extend(sync());
+        assert_eq!(run(input, &gate).await, Duration::ZERO);
+        let outcome = gate.disarm();
+        assert!(!outcome.held && outcome.pipelined);
     }
 }

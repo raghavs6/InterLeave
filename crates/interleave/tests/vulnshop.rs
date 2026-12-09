@@ -75,6 +75,7 @@ async fn start_proxy_tagged(
         Duration::from_secs(5),
         trace,
         current,
+        None,
         errors,
         std::future::pending(),
     ));

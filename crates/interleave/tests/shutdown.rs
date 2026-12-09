@@ -203,6 +203,7 @@ async fn serve_stops_on_shutdown_with_open_connection() {
         Duration::from_secs(5),
         sender,
         interleave::CurrentRequest::default(),
+        None,
         errors,
         async {
             let _ = stopped.await;

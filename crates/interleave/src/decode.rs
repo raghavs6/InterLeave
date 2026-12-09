@@ -19,6 +19,11 @@ pub const PARSE: u8 = b'P';
 pub const BIND: u8 = b'B';
 /// Message type byte of an Execute: run a portal.
 pub const EXECUTE: u8 = b'E';
+/// Message type byte of a Sync: the end of an extended-protocol batch.
+pub const SYNC: u8 = b'S';
+/// Server message type byte of BackendKeyData: `[pid: i32][secret key]`, sent
+/// once during login. The key is 4 bytes before protocol 3.2 and up to 256 after.
+pub const BACKEND_KEY_DATA: u8 = b'K';
 /// Bigger bodies are forwarded but not decoded, so one message cannot make the
 /// proxy hold up to 1 GB (D-041).
 pub const MAX_DECODE_BODY: u64 = 16 * 1024 * 1024;
@@ -85,6 +90,16 @@ pub fn decode(kind: u8, body: &[u8]) -> Result<AppMessage, String> {
     Ok(message)
 }
 
+/// The backend pid from a BackendKeyData body. `None` if the body is too
+/// short to hold a pid and a key, or the pid is not positive.
+pub fn backend_pid(body: &[u8]) -> Option<u32> {
+    if body.len() < 8 {
+        return None;
+    }
+    let pid = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+    u32::try_from(pid).ok().filter(|&pid| pid > 0)
+}
+
 /// Read one zero-terminated string and move `rest` past it. Bytes that are not
 /// valid UTF-8 become U+FFFD (D-042).
 fn cstring(rest: &mut &[u8]) -> Result<String, String> {
@@ -110,6 +125,21 @@ fn take<const N: usize>(rest: &mut &[u8]) -> Result<[u8; N], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_pid_reads_the_first_four_bytes() {
+        let mut body = 4242i32.to_be_bytes().to_vec();
+        body.extend_from_slice(&[9; 4]); // a 4-byte key (protocol 3.0)
+        assert_eq!(backend_pid(&body), Some(4242));
+        body.extend_from_slice(&[9; 28]); // a 32-byte key (protocol 3.2)
+        assert_eq!(backend_pid(&body), Some(4242));
+        assert_eq!(backend_pid(&body[..7]), None, "too short");
+        assert_eq!(
+            backend_pid(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]),
+            None,
+            "negative"
+        );
+    }
 
     fn parse_body(name: &str, sql: &str, oids: &[i32]) -> Vec<u8> {
         let mut b = Vec::new();

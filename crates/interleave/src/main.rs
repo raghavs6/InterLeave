@@ -124,6 +124,7 @@ async fn run_proxy_until(
         startup,
         trace,
         current,
+        None,
         errors,
         shutdown,
     )
