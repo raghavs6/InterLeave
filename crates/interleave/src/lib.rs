@@ -24,7 +24,7 @@ mod startup;
 mod trace;
 mod track;
 
-pub use analyze::{Candidates, analyze, load_trace};
+pub use analyze::{Candidates, analyze, analyze_files, load_trace, summary};
 pub use http::{HttpConfig, Recorded, serve_http};
 pub use scenario::{Request as ScenarioRequest, Scenario};
 pub use trace::{
@@ -51,6 +51,26 @@ pub enum Command {
     /// Record mode: an HTTP proxy in front of the app and the SQL proxy behind
     /// it, in one program. Requests go to the app one at a time.
     Record(RecordArgs),
+    /// Read a recorded trace and scenario; list each request that reads a
+    /// table and later writes it (a candidate for the attack). No database.
+    Analyze(AnalyzeArgs),
+}
+
+/// Flags for `interleave analyze` (D-108). The defaults are the files
+/// `interleave record` writes, so in the same folder no flag is needed.
+#[derive(Debug, Args)]
+pub struct AnalyzeArgs {
+    /// The trace that `interleave record` wrote.
+    #[arg(long, default_value = "trace.jsonl")]
+    pub trace: PathBuf,
+
+    /// The scenario that `interleave record` wrote.
+    #[arg(long, default_value = "scenario.yaml")]
+    pub scenario: PathBuf,
+
+    /// File for the candidates. Replaced if it exists.
+    #[arg(long, default_value = "candidates.json")]
+    pub out: PathBuf,
 }
 
 /// Flags for `interleave record`. The SQL side takes the same flags as
@@ -289,6 +309,35 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn analyze_uses_record_files_by_default() {
+        let cli = parse(&["interleave", "analyze"]).expect("no flags is valid");
+        let Command::Analyze(args) = cli.command else {
+            panic!("expected the analyze command");
+        };
+        assert_eq!(args.trace, PathBuf::from("trace.jsonl"));
+        assert_eq!(args.scenario, PathBuf::from("scenario.yaml"));
+        assert_eq!(args.out, PathBuf::from("candidates.json"));
+        let cli = parse(&[
+            "interleave",
+            "analyze",
+            "--trace",
+            "t",
+            "--scenario",
+            "s",
+            "--out",
+            "o",
+        ])
+        .expect("all flags");
+        let Command::Analyze(args) = cli.command else {
+            panic!("expected the analyze command");
+        };
+        assert_eq!(
+            (args.trace, args.scenario, args.out),
+            ("t".into(), "s".into(), "o".into())
+        );
     }
 
     #[test]

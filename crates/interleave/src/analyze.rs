@@ -266,6 +266,73 @@ fn level(node: &Node) -> Option<Protection> {
     }
 }
 
+/// `interleave analyze`: read both files, analyze, write `candidates.json`
+/// (pretty JSON, so a person can read it and delete a candidate by hand).
+pub fn analyze_files(trace: &Path, scenario: &Path, out: &Path) -> io::Result<Candidates> {
+    let lines = load_trace(trace)?;
+    let scenario = Scenario::load(scenario)?;
+    let found = analyze(&lines, &scenario);
+    let mut text = serde_json::to_string_pretty(&found).map_err(io::Error::other)?;
+    text.push('\n');
+    std::fs::write(out, text)?;
+    Ok(found)
+}
+
+/// The summary `interleave analyze` prints: one block per candidate.
+pub fn summary(found: &Candidates) -> String {
+    let mut out = format!("{} candidates\n", found.candidates.len());
+    for (i, c) in found.candidates.iter().enumerate() {
+        let mut head = format!("{}. {} {}  table {}", i + 1, c.method, c.path, c.table);
+        if c.same_shape.len() > 1 {
+            head += &format!("  ({} requests with this shape)", c.same_shape.len());
+        }
+        if !c.protection.is_empty() {
+            let labels: Vec<_> = c.protection.iter().map(label).collect();
+            head += &format!("  [{}]", labels.join(", "));
+        }
+        if !c.gateable {
+            head += "  [read and write in one message: the gate cannot hold between them]";
+        }
+        out += &format!(
+            "{head}\n   hold after: {}\n   then:       {}\n",
+            one_line(&c.read.sql),
+            one_line(&c.write.sql)
+        );
+    }
+    let skipped = &found.skipped;
+    if skipped.untagged > 0 {
+        out += &format!("skipped {} statements with no request\n", skipped.untagged);
+    }
+    if !skipped.no_scenario.is_empty() {
+        out += &format!(
+            "skipped requests {:?}: in the trace but not in the scenario (no answer from the app)\n",
+            skipped.no_scenario
+        );
+    }
+    for u in &skipped.unparsed {
+        out += &format!("could not parse trace line {}: {}\n", u.seq, u.error);
+    }
+    out
+}
+
+fn label(p: &Protection) -> &'static str {
+    match p {
+        Protection::ForUpdate => "for_update",
+        Protection::ForShare => "for_share",
+        Protection::RepeatableRead => "repeatable_read",
+        Protection::Serializable => "serializable",
+    }
+}
+
+/// SQL on one line, cut to 100 characters, for the screen.
+fn one_line(sql: &str) -> String {
+    let flat = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(100) {
+        Some((cut, _)) => format!("{}...", &flat[..cut]),
+        None => flat,
+    }
+}
+
 /// One trace line of a request, with its parse (or `None` if it did not parse).
 struct Step<'a> {
     line: &'a TraceLine,
@@ -833,6 +900,55 @@ mod tests {
         let out = analyze(&t, &scenario(vec![request(1, "POST", "/x")]));
         let tables: Vec<_> = out.candidates.iter().map(|c| c.table.as_str()).collect();
         assert_eq!(tables, vec!["s", "t"]);
+    }
+
+    #[test]
+    fn summary_names_each_candidate_and_what_was_skipped() {
+        let mut lines: Vec<(Option<u64>, &str)> = vec![(None, "ROLLBACK")];
+        lines.extend(REDEEM.map(|sql| (Some(1), sql)));
+        lines.extend(REDEEM.map(|sql| (Some(2), sql)));
+        lines.push((
+            Some(3),
+            "SELECT stock\n  FROM products WHERE id = $1 FOR UPDATE",
+        ));
+        lines.push((Some(3), "UPDATE products SET stock = $1 WHERE id = $2"));
+        let s = scenario(vec![
+            request(1, "POST", "/redeem?code=A"),
+            request(2, "POST", "/redeem?code=B"),
+            request(3, "POST", "/buy_safe"),
+        ]);
+        let text = summary(&analyze(&trace(&lines), &s));
+        assert_eq!(
+            text,
+            "2 candidates\n\
+             1. POST /redeem?code=A  table coupons  (2 requests with this shape)\n\
+             \x20  hold after: SELECT used FROM coupons WHERE code = $1\n\
+             \x20  then:       UPDATE coupons SET used = true WHERE code = $1\n\
+             2. POST /buy_safe  table products  [for_update]\n\
+             \x20  hold after: SELECT stock FROM products WHERE id = $1 FOR UPDATE\n\
+             \x20  then:       UPDATE products SET stock = $1 WHERE id = $2\n\
+             skipped 1 statements with no request\n"
+        );
+        assert_eq!(
+            one_line(&"x".repeat(150)),
+            format!("{}...", "x".repeat(100))
+        );
+    }
+
+    #[test]
+    fn a_bad_trace_line_names_its_line_number() {
+        let dir = std::env::temp_dir().join(format!("interleave-analyze-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("trace.jsonl");
+        std::fs::write(
+            &path,
+            "{\"seq\":1,\"request\":1,\"sql\":\"BEGIN\"}\n\nnot json\n",
+        )
+        .expect("write");
+        let err = load_trace(&path).expect_err("line 3 is bad");
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("line 3"), "{err}");
     }
 
     #[test]
