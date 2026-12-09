@@ -1,0 +1,75 @@
+# CI: the same checks AGENTS.md asks for before every commit, run on every PR.
+# fmt and clippy fail fast; the tests run against a real Postgres 16, never a mock.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to the same PR cancels the old run, so we never wait on stale results.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # Pinned, not ubuntu-latest: the image ships the psql and pgbench the tests call.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    services:
+      # Same setup as docker-compose.test.yml: a throwaway test database on port 55432.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+
+    env:
+      INTERLEAVE_TEST_PG: 127.0.0.1:55432
+      PGUSER: postgres
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # Caches ~/.cargo and target/ between runs, so a run does not rebuild every crate.
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Python packages for the driver and vulnshop tests
+        run: |
+          python -m pip install -r crates/interleave/tests/drivers/requirements.txt
+          python -m pip install -r examples/vulnshop/requirements.txt
+          echo "INTERLEAVE_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+
+      - name: Show client tool versions
+        run: |
+          psql --version
+          pgbench --version
+
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test

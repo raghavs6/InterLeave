@@ -995,3 +995,87 @@ Rules (also in `AGENTS.md`, section 2):
   - D-075's 8 small steps with all decisions up front: slow, and decisions were made far from their code.
 - **Learn:** Match the review unit to the decision unit: decide, build, check, then decide the next thing.
 
+## D-082: The AI PR reviewer is Google's run-gemini-cli Action, paid for with an API key
+
+- **Date:** 2026-12-04
+- **Status:** Accepted
+- **Decision:** A Gemini model reviews each PR through Google's `run-gemini-cli` GitHub Action. It signs in with a Gemini API key from Google AI Studio, stored as the repo secret `GEMINI_API_KEY`. To pay for it, Raghav can claim the monthly Google Cloud credits that come with his Google AI subscription in AI Studio and link them to the key's project.
+- **Why:** It is Google's own Action, its whole setup is files in the repo we can read and review, and it posts inline comments on exact lines. A Google AI subscription cannot sign in from CI: Gemini CLI stopped serving AI Pro / Ultra sign-ins on 2026-06-18, and the subscription gives no API quota by itself. Its monthly Cloud credits can pay for API key use, which also moves the key off the free tier (free-tier prompts may be used by Google to improve its products, and the free quota is small).
+- **Rejected:**
+  - Gemini Code Assist GitHub app: the free version shut down on 2026-07-17. The enterprise version needs a billed Google Cloud project and Developer Connect, and is still in Preview.
+  - Our own Action that sends the diff in one API call: we would maintain it, it sees only the diff, and it posts one big comment, not inline comments.
+- **Learn:** Check that a free service still exists before you build on it. AI developer tools change their plans every few months.
+
+## D-083: CI runs fmt, clippy and tests against a real Postgres on every PR
+
+- **Date:** 2026-12-04
+- **Status:** Accepted
+- **Decision:** `.github/workflows/ci.yml` runs on every PR and every push to `main`. One job runs `cargo fmt --check`, then `cargo clippy --all-targets -- -D warnings`, then `cargo test`. Postgres 16 runs as a service container on port 55432 with trust auth, like `docker-compose.test.yml`. The runner is pinned to `ubuntu-24.04`, whose image has `psql` and `pgbench`. `Swatinem/rust-cache` caches the build; `actions/setup-python` installs psycopg and the vulnshop packages.
+- **Why:** AGENTS.md asks for these three checks before every commit, but nothing enforced them. An AI reviewer guesses; CI proves. The tests already need a real Postgres and real clients, and a service container gives both with no code change.
+- **Rejected:**
+  - Separate jobs for lint and tests: they would run at the same time, but each job builds the crates again. One job is simpler and the cache is shared.
+  - `ubuntu-latest`: it moves to a new Ubuntu on GitHub's schedule, and `psql` / `pgbench` versions could change under us.
+  - testcontainers inside `cargo test`: a new crate and a code change, for the same result.
+- **Learn:** Make the machine run the rules you wrote down. A rule that only lives in a document gets skipped.
+
+## D-084: The reviewer runs on ready PRs and on request, and only comments
+
+- **Date:** 2026-12-04
+- **Status:** Accepted
+- **Decision:** `.github/workflows/gemini-review.yml` runs when a non-draft PR opens, when a draft PR is marked "Ready for review", or when the owner or a collaborator comments `@gemini-cli /review [extra focus]`. It never runs for PRs from forks. It posts a review with event `COMMENT` only, never `APPROVE` or `REQUEST_CHANGES`. It can read repo files (`read_file`, `glob`, `grep_search`, `list_directory`) but cannot run commands or write files. The Action is pinned to the v0.1.22 commit. It is one workflow file.
+- **Why:** Phase PRs open as drafts while work goes on; a review of half-done work wastes quota and adds noise, so the review waits for "ready". A comment lets us ask for a second review after big changes, with a focus such as "error paths". Forks cannot get the API key. A bot must not approve. Read-only file access lets it check callers around the diff without the risk of running PR code. Pinning the commit means a changed Action cannot see our key until we update it on purpose.
+- **Rejected:**
+  - Google's example layout (a `gemini-dispatch.yml` router plus `gemini-review.yml`): built for several commands (triage, invoke); we use one, so one file is easier to read.
+  - Review on every push (`synchronize`): many reviews of the same PR, uses quota fast. The comment trigger covers this case.
+  - No file tools (Google's default): the reviewer could only see the diff, and many bugs show only with the code around it.
+- **Learn:** Give an automated agent the least power that does the job: read, comment, nothing more.
+
+## D-085: Review rules live in GEMINI.md, the review steps in our own command file
+
+- **Date:** 2026-12-04
+- **Status:** Accepted (command file renamed by D-086)
+- **Decision:** `GEMINI.md` (repo root, loaded by Gemini CLI by itself) lists what to look for in InterLeave: `unwrap` and unchecked lengths on network bytes, split TCP reads, locks across `.await`, tasks with no stop, waits with no timeout, gate rules, swallowed errors, test rules, and project rules. It also says what not to comment on (format, lint, style). `.gemini/commands/gemini-review.toml` holds the review steps and comment format, based on Google's example, and the workflow calls it as `/gemini-review`.
+- **Why:** Generic reviewers comment on style and miss the bugs that matter for a protocol proxy. A short, specific list points the model at them. Fewer, surer comments are worth more than many guesses. Keeping the steps in our repo pins them: Google's code-review extension loads from its `main` branch on every run and could change.
+- **Rejected:**
+  - Import all of `AGENTS.md`: most of it is about how we work (explain, then build), which would confuse a reviewer.
+  - Use the code-review extension's prompt as is: generic, and not pinned.
+- **Learn:** An AI reviewer is only as good as its instructions. Tell it what a bug looks like in this project, and what to ignore.
+
+## D-086: Make the reviewer run: rename its command, and allow its GitHub tools by name
+
+- **Date:** 2026-12-04
+- **Status:** Accepted
+- **Decision:** Two changes to the reviewer from D-084 and D-085. (1) Rename `.gemini/commands/gemini-review.toml` to `.gemini/commands/interleave-review.toml`; the workflow calls it with `prompt: /interleave-review`. (2) Add the three GitHub MCP tools to `tools.core` by their full names: `mcp_github_pull_request_read`, `mcp_github_pull_request_review_write`, `mcp_github_add_comment_to_pending_review`. Also, the repository variable `GEMINI_DEBUG=true` now turns on the CLI debug log (off by default). The reviewer still has no shell tool.
+- **Why:**
+  - Problem 1. The first run failed with `Blocked command: "echo $REPOSITORY". Reason: Blocked by policy.` Our command file has no `echo`. The Action has a step "Install Custom Commands" that copies its own command files into `.gemini/commands/` before the CLI starts. Its `gemini-review.toml` has the same name as ours, so it replaced ours. Google's file reads the PR values with `!{echo $REPOSITORY}`, a shell command, and our settings give no shell, so the CLI stopped. `cp` only replaces files with the same name, so a name the Action does not ship keeps our file.
+  - Problem 2. With the rename, the CLI ran our prompt, but the model never called `pull_request_read`. It read random files until it hit the 25-turn limit. A debug run showed it never got the GitHub tools. In Gemini CLI 0.72, `tools.core` is not only a list of built-in tools: the CLI turns it into policy rules "allow these" plus "deny every other tool" (`packages/core/src/policy/config.js`). That deny rule has a higher priority than the rule for a configured MCP server, so it hid the three GitHub tools from the model. Naming them in the list allows them.
+- **Rejected:**
+  - Allow `echo` (or the shell) in the tool settings: gives the reviewer a shell, which D-084 removed on purpose.
+  - Put our prompt inline in the workflow `prompt:` field: works, but a long prompt in YAML is hard to read. One rename is smaller.
+  - Remove `tools.core`: then the model gets every built-in tool, shell and file writes too (D-084 again).
+  - `trust: true` on the MCP server: its rule priority is below the core-list deny rule, so it would not help.
+  - Raise `maxSessionTurns`: the model was lost, not slow. More turns only cost more.
+- **Learn:** Two lessons. A tool can write into your repo folder before it runs: when your file "does not run", check if something replaced it. And an "allowlist" can mean more than its name says. Read the code that applies it, and turn on debug logs before you guess.
+
+## D-087: Pin opentelemetry-api, a package fastapi pulls in, to 1.45.3
+
+- **Date:** 2026-12-04
+- **Status:** Accepted
+- **Decision:** `examples/vulnshop/requirements.txt` pins `opentelemetry-api==1.45.3`. vulnshop does not import it; `fastapi` 0.165.0 needs it.
+- **Why:** `opentelemetry-api` 1.46.0 came out on 2026-12-04 and changed `get_logger()`. FastAPI calls it on every request, so every vulnshop request answered 500 with a `TypeError`. D-066 pinned only the packages we name, so pip took the new version. The first CI run (PR 8) hung in `tests/vulnshop.rs`, and a fresh local venv hung the same way. With 1.45.3 the three vulnshop tests pass in 1.3 s.
+- **Rejected:**
+  - Pin every package with `pip freeze` (a lock file): stops this whole class of break, but it is a bigger change to D-066 and needs Raghav's sign-off. Worth a separate decision.
+  - Upgrade fastapi: the newest one (0.165.1, 2026-12-03) came out before 1.46.0, so it has no fix, and a new fastapi can change other things.
+- **Learn:** Pinning only your direct packages is not a full pin. A package you never named can change under you on any day.
+
+## D-088: vulnshop tests write the app's stderr to a file, and every HTTP call has a timeout
+
+- **Date:** 2026-12-04
+- **Status:** Accepted
+- **Decision:** In `tests/vulnshop.rs`, `start_app` sends uvicorn's stderr to a file in the temp folder (`interleave-vulnshop-<port>.stderr`), not to a pipe. `http()` now fails with a `TimedOut` error after `APP_TIMEOUT` (20 s). When the app does not get ready, the panic shows the last `/health` answer and the stderr file.
+- **Why:** The CI hang of PR 8 (D-087) had a second cause in the test itself. The test piped the app's stderr but read it only after the app exited. A pipe holds about 64 KB. The broken app printed one traceback per failed request, the readiness loop sent a request every 100 ms, so the pipe filled, and the app's main thread blocked on its next write (checked: `wchan` = `anon_pipe_write`). The test then waited forever in `read_to_end`. A file never fills up, so the app never blocks. The timeout is a second guard: AGENTS.md says a test must never hang, and the comment on `APP_TIMEOUT` already said it bounds one HTTP request, but the code did not do it. Checked: with `opentelemetry-api` 1.46.0, all three vulnshop tests now fail in 20 s and print the `TypeError`; with the pin they pass in 1.5 s.
+- **Rejected:**
+  - Read the pipe in a background task into a shared buffer: also works, but needs a task with an owner and a buffer passed to every caller. A file is less code.
+  - Send stderr to `Stdio::null()`: no block, but we lose the app's error, which is what told us the cause here.
+  - Only the timeout: the test would fail, but with "no answer" instead of the real error, because the app would still be frozen.
+- **Learn:** A pipe to a child process is a small buffer, not a log. If nobody reads it while the child runs, the child freezes when the buffer is full.
