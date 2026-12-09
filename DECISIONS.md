@@ -1176,3 +1176,15 @@ Rules (also in `AGENTS.md`):
   - Reset the number by hand on each return path: easy to miss one, and cancellation has no return path.
   - Renumber ids so they have no gaps: then trace ids and scenario ids would not match.
 - **Learn:** When two guards protect related state, the order they are released in is part of the design. Write it down.
+
+## D-097: Headers are written as `"name: value"` lines; vulnshop gets a recorded example scenario
+
+- **Date:** 2026-12-09
+- **Status:** Accepted
+- **Decision:** In `scenario.yaml`, each header is one string, `'content-type: application/json'`, in a list (order and repeats kept). Reading splits at the first `:`. `examples/vulnshop/record_demo.py` sends one request per endpoint through `interleave record`, and `examples/vulnshop/scenario.example.yaml` is that real recording with the invariants from `race.py` added by hand. A unit test loads the example, so the format cannot drift from it. Found while building.
+- **Why:** The agreed shape was a list of `[name, value]` pairs. `yaml_serde` writes pairs as nested lists (`- - host` then `  - 127.0.0.1:8080`), which is hard to read and edit, and D-010 chose YAML for people. One line per header reads like HTTP itself. Checked end to end with the release binary: 8 requests answered 200, 40 trace lines, every line tagged, 0 untagged, 8 scenario entries.
+- **Rejected:**
+  - Nested pairs: correct, but hard to read.
+  - A map: loses repeated headers (two `Cookie` lines) and order.
+  - `{name, value}` objects: readable, but 2 lines per header.
+- **Learn:** Look at the file a person will read before you settle a format. The struct can stay the same; only its text form changes.

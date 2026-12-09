@@ -30,7 +30,9 @@ pub struct Request {
     /// Path and query, as sent: `/redeem?code=SAVE10`.
     pub path: String,
     /// Pairs, not a map: HTTP allows the same name twice, and order is kept.
-    /// `Authorization` and `Cookie` are kept as sent (D-092).
+    /// `Authorization` and `Cookie` are kept as sent (D-092). In the file each
+    /// one is a line `"name: value"`, which is easy to read and edit (D-097).
+    #[serde(with = "header_lines")]
     pub headers: Vec<(String, String)>,
     /// The body as text. If it is not UTF-8, it is written as hex and
     /// `body_hex` is true (D-094).
@@ -43,6 +45,30 @@ pub struct Request {
 
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+/// Headers in the file: `- "content-type: application/json"`.
+mod header_lines {
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(headers: &[(String, String)], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(
+            headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {value}")),
+        )
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(String, String)>, D::Error> {
+        Vec::<String>::deserialize(d)?
+            .into_iter()
+            .map(|line| match line.split_once(':') {
+                Some((name, value)) => Ok((name.trim().to_owned(), value.trim().to_owned())),
+                None => Err(D::Error::custom(format!("header {line:?} has no ':'"))),
+            })
+            .collect()
+    }
 }
 
 impl Request {
@@ -167,7 +193,14 @@ mod tests {
         scenario.save(&path).await.expect("save");
         assert!(!temp_path(&path).exists(), "the temp file was renamed away");
         let back = Scenario::load(&path).expect("load");
+        let text = std::fs::read_to_string(&path).expect("read");
         std::fs::remove_file(&path).ok();
+        assert!(
+            text.contains("- 'content-type: application/json'")
+                || text.contains("- \"content-type: application/json\"")
+                || text.contains("- content-type: application/json"),
+            "{text}"
+        );
         assert_eq!(back, scenario);
         assert_eq!(back.requests[1].body, "ff0041");
         assert_eq!(back.requests[1].body_bytes().unwrap(), [0xff, 0x00, 0x41]);
@@ -195,5 +228,18 @@ mod tests {
         assert!(request.body_bytes().is_err());
         request.body = "zz".into();
         assert!(request.body_bytes().is_err());
+    }
+
+    /// The checked-in example must stay readable by this build.
+    #[test]
+    fn the_vulnshop_example_scenario_loads() {
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/vulnshop/scenario.example.yaml"
+        ));
+        let scenario = Scenario::load(path).expect("load the example");
+        assert_eq!(scenario.requests.len(), 8);
+        assert_eq!(scenario.invariants.len(), 8);
+        assert_eq!(scenario.requests[0].path, "/redeem?code=SAVE10");
     }
 }

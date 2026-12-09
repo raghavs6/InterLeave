@@ -1,0 +1,96 @@
+# vulnshop's scenario, recorded with `interleave record` and record_demo.py
+# (see README.md). Only the invariants below were added by hand (D-010):
+# record mode writes `invariants: []`. Each one must be true after any run.
+version: 1
+app: 127.0.0.1:8000
+requests:
+- id: 1
+  method: POST
+  path: /redeem?code=SAVE10
+  headers:
+  - 'accept-encoding: identity'
+  - 'content-type: application/x-www-form-urlencoded'
+  - 'user-agent: Python-urllib/3.13'
+  - 'host: 127.0.0.1:8080'
+  body: ''
+  status: 200
+- id: 2
+  method: POST
+  path: /redeem_safe?code=SAFE10
+  headers:
+  - 'accept-encoding: identity'
+  - 'content-type: application/x-www-form-urlencoded'
+  - 'user-agent: Python-urllib/3.13'
+  - 'host: 127.0.0.1:8080'
+  body: ''
+  status: 200
+- id: 3
+  method: POST
+  path: /buy?product=1
+  headers:
+  - 'accept-encoding: identity'
+  - 'content-type: application/x-www-form-urlencoded'
+  - 'user-agent: Python-urllib/3.13'
+  - 'host: 127.0.0.1:8080'
+  body: ''
+  status: 200
+- id: 4
+  method: POST
+  path: /buy_safe?product=2
+  headers:
+  - 'accept-encoding: identity'
+  - 'content-type: application/x-www-form-urlencoded'
+  - 'user-agent: Python-urllib/3.13'
+  - 'host: 127.0.0.1:8080'
+  body: ''
+  status: 200
+- id: 5
+  method: POST
+  path: /transfer?src=1&dst=2&amount=60
+  headers:
+  - 'accept-encoding: identity'
+  - 'content-type: application/x-www-form-urlencoded'
+  - 'user-agent: Python-urllib/3.13'
+  - 'host: 127.0.0.1:8080'
+  body: ''
+  status: 200
+- id: 6
+  method: POST
+  path: /transfer_safe?src=3&dst=4&amount=60
+  headers:
+  - 'accept-encoding: identity'
+  - 'content-type: application/x-www-form-urlencoded'
+  - 'user-agent: Python-urllib/3.13'
+  - 'host: 127.0.0.1:8080'
+  body: ''
+  status: 200
+- id: 7
+  method: POST
+  path: /oncall/leave?doctor=1
+  headers:
+  - 'accept-encoding: identity'
+  - 'content-type: application/x-www-form-urlencoded'
+  - 'user-agent: Python-urllib/3.13'
+  - 'host: 127.0.0.1:8080'
+  body: ''
+  status: 200
+- id: 8
+  method: POST
+  path: /oncall/leave_safe?doctor=3
+  headers:
+  - 'accept-encoding: identity'
+  - 'content-type: application/x-www-form-urlencoded'
+  - 'user-agent: Python-urllib/3.13'
+  - 'host: 127.0.0.1:8080'
+  body: ''
+  status: 200
+# Added by hand, one per endpoint, from race.py.
+invariants:
+- "SELECT count(*) <= 1 FROM redemptions WHERE code = 'SAVE10'"
+- "SELECT count(*) <= 1 FROM redemptions_safe WHERE code = 'SAFE10'"
+- "SELECT stock >= 0 AND stock + (SELECT count(*) FROM orders WHERE product_id = 1) = 1 FROM products WHERE id = 1"
+- "SELECT stock >= 0 AND stock + (SELECT count(*) FROM orders WHERE product_id = 2) = 1 FROM products WHERE id = 2"
+- "SELECT sum(balance) = 100 AND min(balance) >= 0 FROM accounts WHERE id IN (1, 2)"
+- "SELECT sum(balance) = 100 AND min(balance) >= 0 FROM accounts WHERE id IN (3, 4)"
+- "SELECT count(*) >= 1 FROM doctors WHERE shift = 'racy' AND on_call"
+- "SELECT count(*) >= 1 FROM doctors WHERE shift = 'safe' AND on_call"

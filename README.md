@@ -29,6 +29,7 @@ Early. Nothing is ready to use yet.
 - Done: project plan, rules, and decision log.
 - Done: phase 1, a proxy that passes all traffic through and writes every SQL statement to `trace.jsonl`.
 - Done: phase 2, [vulnshop](examples/vulnshop/), an example app with four planted race bugs and a safe twin for each, tested through the proxy.
+- Done: phase 3, `interleave record`. It sits in front of your app too, lets one HTTP request through at a time, tags each SQL statement with the request that sent it, and writes the requests to `scenario.yaml`.
 - Later: find risky reads, the gate, the bug check, and reports. See the build plan in [PROJECT.md](PROJECT.md).
 
 ## Build and run (phase 1)
@@ -49,6 +50,16 @@ psql -h 127.0.0.1 -p 6432 -U postgres -c 'SELECT 1'
 The proxy writes one JSON line per statement to `trace.jsonl` (change it with `--trace`). Press Ctrl-C to stop it; it writes every queued line before it exits. Run `interleave proxy --help` for all flags.
 
 To use it with your app, change only the database port in your app's settings, from 5432 to 6432.
+
+## Record your app's requests (phase 3)
+
+```sh
+# Reset your test database first, so the recording starts from a known state.
+interleave record --upstream 127.0.0.1:5432 --listen 127.0.0.1:6432 \
+                  --app 127.0.0.1:8000 --http-listen 127.0.0.1:8080
+```
+
+Point your app's database at port 6432, and send your tests or clicks to port 8080 instead of 8000. Requests reach the app one at a time. Each line of `trace.jsonl` gets `"request": N`, and `scenario.yaml` lists request N (method, path, headers, body, status). Add invariants to it by hand. Press Ctrl-C to stop. The scenario is rewritten after every request, so a hard kill loses at most one. `scenario.yaml` keeps `Authorization` and `Cookie` headers as sent: do not commit it if they are real logins. Example: [examples/vulnshop/scenario.example.yaml](examples/vulnshop/scenario.example.yaml).
 
 ## Learn more
 
