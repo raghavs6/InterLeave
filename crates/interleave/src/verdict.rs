@@ -140,7 +140,7 @@ pub struct TableDiff {
     pub table: String,
     pub serial_rows: usize,
     pub gated_rows: usize,
-    /// Columns left out of the compare: from a sequence, or noise (D-122).
+    /// Columns left out of the compare: unstable, or noise (D-122).
     pub ignored_columns: Vec<String>,
     /// Rows only one after the other has (at most 5), as `col=value, ...`.
     pub only_serial: Vec<String>,
@@ -228,6 +228,14 @@ pub fn judge(
         );
     let serial_ok = serial.iter().all(|r| r.answers.iter().all(Answer::handled));
     let gated_answered = gated.answers.iter().all(|a| matches!(a, Answer::Status(_)));
+    let refused = |a: &Answer| !matches!(a, Answer::Status(200..=299));
+    if serial[0].answers.iter().all(refused) {
+        notes.push(format!(
+            "one after the other, both copies were refused ({}): the start data may be \
+             used up; reset it before the attack",
+            answers(&serial[0].answers)
+        ));
+    }
     let (verdict, why) = if proof.found() {
         let why = if proof.invariants_failed.is_empty() {
             "the gated run left data that no serial order leaves".to_string()
@@ -303,8 +311,10 @@ fn sorted(answers: &[Answer; 2]) -> Vec<String> {
 }
 
 /// Compare the gated state with the first serial state, table by table
-/// (D-122). Ignored: columns whose value comes from a sequence, and columns
-/// whose values differ between the two serial runs (noise, like `now()`).
+/// (D-122). Ignored: unstable columns (from a sequence, or a timestamp: a
+/// `now()` rounded to seconds can match in both serial runs and still differ
+/// in the gated run), and columns whose values differ between the two serial
+/// runs (noise, like `gen_random_uuid()`).
 /// A table whose row count differs between the serial runs is not compared.
 pub fn compare(first: &State, second: &State, gated: &State) -> (Vec<TableDiff>, Vec<String>) {
     let mut diffs = Vec::new();
@@ -326,7 +336,7 @@ pub fn compare(first: &State, second: &State, gated: &State) -> (Vec<TableDiff>,
         }
         let keep: Vec<usize> = (0..s1.columns.len())
             .filter(|&i| {
-                !s1.from_sequence.get(i).copied().unwrap_or(false)
+                !s1.unstable.get(i).copied().unwrap_or(false)
                     && column_values(s1, i) == column_values(s2, i)
             })
             .collect();
@@ -602,7 +612,7 @@ mod tests {
             "redemptions".into(),
             Rows {
                 columns: vec!["id".into(), "code".into(), "at".into()],
-                from_sequence: vec![true, false, false],
+                unstable: vec![true, false, false],
                 rows: rows
                     .iter()
                     .map(|(id, code, at)| {
@@ -683,6 +693,18 @@ mod tests {
         // A safe twin in the gated run can use sequence numbers in another order.
         let s = state(&[("1", "A", "x"), ("2", "B", "x")]);
         let g = state(&[("3", "B", "x"), ("2", "A", "x")]);
+        assert_eq!(compare(&s, &s, &g).0, vec![]);
+    }
+
+    #[test]
+    fn a_timestamp_that_matches_in_both_serial_runs_is_still_ignored() {
+        // `at` is `now()` rounded to seconds: both serial runs fell in 10:00,
+        // the gated run in 10:01. Without the unstable mark this is a race.
+        let mut s = state(&[("1", "SAFE10", "10:00")]);
+        let mut g = state(&[("1", "SAFE10", "10:01")]);
+        for st in [&mut s, &mut g] {
+            st.tables.get_mut("redemptions").expect("table").unstable = vec![true, false, true];
+        }
         assert_eq!(compare(&s, &s, &g).0, vec![]);
     }
 

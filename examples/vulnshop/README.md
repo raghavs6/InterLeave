@@ -44,3 +44,18 @@ python record_demo.py --url http://127.0.0.1:8080
 
 `scenario.example.yaml` is that recording, with the invariants from `race.py` added by hand.
 
+
+## Find and prove the bugs (phases 4 to 6)
+
+```sh
+# Add the invariants to scenario.yaml (copy them from scenario.example.yaml), then:
+cargo run -p interleave -- analyze             # writes candidates.json
+python reset.py --template                     # the recording used up the coupons and stock
+cargo run -p interleave -- attack --listen 127.0.0.1:6432 --upstream 127.0.0.1:5432 \
+    --app 127.0.0.1:8000 --db "host=127.0.0.1 port=5432 user=postgres dbname=vulnshop"
+DATABASE_URL=postgresql://postgres@127.0.0.1:6432/vulnshop uvicorn app:app --port 8000
+# attack prints one verdict per candidate, writes report.md and report.json,
+# puts the data back as it found it, and exits 1: /redeem, /buy and /transfer are race bugs.
+```
+
+`/oncall/leave` shows `safe`: two copies of one doctor cannot break the rota. Write skew needs two different doctors (D-118).

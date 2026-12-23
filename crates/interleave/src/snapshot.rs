@@ -17,7 +17,8 @@ const SCHEMA: &str = "interleave_snapshot";
 /// Every table InterLeave saves and compares: ordinary and partitioned
 /// tables in user schemas (a partition is saved through its parent). For each
 /// column: its name, its quoted name, whether it is generated (it cannot be
-/// inserted), and whether its value comes from a sequence (D-122).
+/// inserted), and whether it is unstable: its value comes from a sequence or
+/// is a time, so it can differ from run to run with no race (D-122).
 const TABLES: &str = "
 SELECT format('%I.%I', n.nspname, c.relname),
        CASE WHEN c.relkind = 'p' THEN '' ELSE 'ONLY ' END || format('%I.%I', n.nspname, c.relname),
@@ -31,6 +32,8 @@ SELECT format('%I.%I', n.nspname, c.relname),
                 FILTER (WHERE a.attnum IS NOT NULL), '{}'),
        coalesce(array_agg(a.attidentity <> ''
                           OR coalesce(pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval(%', false)
+                          OR a.atttypid IN ('timestamp'::regtype, 'timestamptz'::regtype,
+                                            'time'::regtype, 'timetz'::regtype)
                           ORDER BY a.attnum)
                 FILTER (WHERE a.attnum IS NOT NULL), '{}')
 FROM pg_class c
@@ -109,7 +112,7 @@ struct Table {
     columns: Vec<String>,
     quoted: Vec<String>,
     generated: Vec<bool>,
-    from_sequence: Vec<bool>,
+    unstable: Vec<bool>,
 }
 
 impl Table {
@@ -143,9 +146,10 @@ pub struct State {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rows {
     pub columns: Vec<String>,
-    /// Columns whose value comes from a sequence (serial, identity). The
-    /// compare ignores them (D-122).
-    pub from_sequence: Vec<bool>,
+    /// Columns whose value can differ from run to run with no race: from a
+    /// sequence (serial, identity), or a timestamp or time. The compare
+    /// ignores them (D-122).
+    pub unstable: Vec<bool>,
     pub rows: Vec<Vec<Option<String>>>,
 }
 
@@ -181,7 +185,7 @@ impl Snapshot {
                 columns: r.get(3),
                 quoted: r.get(4),
                 generated: r.get(5),
-                from_sequence: r.get(6),
+                unstable: r.get(6),
             })
             .collect();
         let mut save = format!("DROP SCHEMA IF EXISTS {SCHEMA} CASCADE; CREATE SCHEMA {SCHEMA};");
@@ -278,7 +282,7 @@ impl Snapshot {
                 t.label.clone(),
                 Rows {
                     columns: t.columns.clone(),
-                    from_sequence: t.from_sequence.clone(),
+                    unstable: t.unstable.clone(),
                     rows,
                 },
             );

@@ -25,6 +25,7 @@ The proposal (every option weighed) and the teaching brief are in the project fi
 | F: fix hint | D-124: one fixed sentence per case, from the analyzer's labels |
 | E, G: program | D-125: `attack` gains `--db` (replaces `--monitor`), `--reset-timeout`, `--report-md`, `--report-json` |
 | H: write skew | D-126: same-request pairs only for now (D-118 stays open for a later phase) |
+| Found by the attack on the diff | D-127: timestamp and time columns are unstable (ignored); a signal exits 2; a used-up start state gets a note |
 
 ## The steps
 
@@ -37,7 +38,8 @@ The proposal (every option weighed) and the teaching brief are in the project fi
 4. End to end on vulnshop                       -> verify: 3 spreads; /redeem, /buy, /transfer race;
                                                       safe twins and /oncall/leave safe; exit 1;
                                                       data back at the start afterwards          DONE
-5. Attack the diff, PR, teaching brief
+5. Attack the diff                              -> verify: a test or a run for each finding    DONE
+6. PR, teaching brief
 ```
 
 ## Measured time per candidate (vulnshop, debug build, 5 runs of 7 candidates)

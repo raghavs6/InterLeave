@@ -73,7 +73,7 @@ CREATE TABLE redemptions (
     code text NOT NULL REFERENCES coupons (code),
     shout text GENERATED ALWAYS AS (upper(code)) STORED
 );
-CREATE TABLE audit (n serial PRIMARY KEY, what text);
+CREATE TABLE audit (n serial PRIMARY KEY, what text, at timestamptz(0) DEFAULT now());
 CREATE FUNCTION log_it() RETURNS trigger LANGUAGE plpgsql AS
   $$ BEGIN INSERT INTO audit (what) VALUES (NEW.code); RETURN NEW; END $$;
 CREATE TRIGGER log_it AFTER INSERT ON redemptions FOR EACH ROW EXECUTE FUNCTION log_it();
@@ -107,7 +107,7 @@ async fn everything(c: &Client) -> String {
     let sql = [
         "SELECT string_agg(code || used, ',' ORDER BY code) FROM coupons",
         "SELECT string_agg(id || code || shout, ',' ORDER BY id) FROM redemptions",
-        "SELECT string_agg(n || what, ',' ORDER BY n) FROM audit",
+        "SELECT string_agg(n || what || at, ',' ORDER BY n) FROM audit",
         r#"SELECT string_agg(id || ':' || "Qty", ',' ORDER BY id) FROM shop."Orders""#,
         "SELECT string_agg(name, ',' ORDER BY name) FROM animals",
         "SELECT string_agg(name || bark, ',') FROM dogs",
@@ -184,7 +184,7 @@ async fn state_reads_each_table_once_and_marks_sequence_columns() {
     assert_eq!(state.tables["events"].rows.len(), 2);
     let r = &state.tables["redemptions"];
     assert_eq!(r.columns, ["id", "code", "shout"]);
-    assert_eq!(r.from_sequence, [true, false, false]);
+    assert_eq!(r.unstable, [true, false, false]);
     assert_eq!(
         r.rows,
         [[
@@ -193,7 +193,8 @@ async fn state_reads_each_table_once_and_marks_sequence_columns() {
             Some("SAFE10".into())
         ]]
     );
-    assert_eq!(state.tables["shop.Orders"].from_sequence, [true, false]);
+    assert_eq!(state.tables["shop.Orders"].unstable, [true, false]);
+    assert_eq!(state.tables["audit"].unstable, [true, false, true]);
     snapshot.remove(&side).await.expect("remove");
 }
 

@@ -34,7 +34,8 @@ async fn main() -> ExitCode {
 
 /// Run the SQL proxy with the gate, wait for the app, save the start data,
 /// judge each candidate, write the reports, put the start data back, and
-/// stop. SIGINT or SIGTERM stops it early (the data is still put back).
+/// stop. SIGINT or SIGTERM stops it early: the data is still put back, and
+/// there is no verdict (an error, exit 2).
 /// `Ok(true)` if a race bug was proved.
 async fn run_attack(args: AttackArgs) -> Result<bool, Box<dyn std::error::Error>> {
     let candidates = interleave::load_candidates(&args.candidates)?;
@@ -90,7 +91,9 @@ async fn run_attack(args: AttackArgs) -> Result<bool, Box<dyn std::error::Error>
         ready = setup => Some(ready),
         () = &mut signal => None,
     };
-    let mut outcome: Result<Option<interleave::Report>, String> = Ok(None);
+    // A stop by a signal gives no verdict: exit 2, so CI never reads it as a pass.
+    let stopped = || Err("stopped by a signal before the verdict".to_string());
+    let mut outcome: Result<interleave::Report, String> = stopped();
     match ready {
         None => {}
         Some(Err(e)) => outcome = Err(e),
@@ -98,8 +101,8 @@ async fn run_attack(args: AttackArgs) -> Result<bool, Box<dyn std::error::Error>
             let driver =
                 interleave::run_attack(&candidates, &scenario, &gate, &db, &snapshot, &config);
             outcome = tokio::select! {
-                report = driver => report.map(Some),
-                () = &mut signal => Ok(None),
+                report = driver => report,
+                () = &mut signal => stopped(),
             };
             // A signal can stop the driver mid-pair: let go of a held copy
             // first, or its open transaction would block the reset.
@@ -126,9 +129,7 @@ async fn run_attack(args: AttackArgs) -> Result<bool, Box<dyn std::error::Error>
         written.lines,
         args.trace.display()
     );
-    let Some(report) = outcome? else {
-        return Ok(false);
-    };
+    let report = outcome?;
     let json = serde_json::to_string_pretty(&report)? + "\n";
     std::fs::write(&args.report_json, json)
         .map_err(|e| format!("{}: {e}", args.report_json.display()))?;
