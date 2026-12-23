@@ -1,0 +1,289 @@
+//! The verdict's snapshot and reset on a real Postgres (D-120, D-122).
+//!
+//! Needs the test Postgres (`INTERLEAVE_TEST_PG`, `PGUSER=postgres`), as
+//! `passthrough.rs` does. Each test makes its own database.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use interleave::{Db, Snapshot};
+use tokio_postgres::{Client, NoTls};
+
+const PG_ENV: &str = "INTERLEAVE_TEST_PG";
+
+fn upstream() -> SocketAddr {
+    let value = std::env::var(PG_ENV)
+        .unwrap_or_else(|_| panic!("{PG_ENV} is not set; see the top of tests/passthrough.rs"));
+    value
+        .parse()
+        .unwrap_or_else(|e| panic!("{PG_ENV}={value:?} is not host:port: {e}"))
+}
+
+fn dsn(user: &str, db: &str) -> String {
+    let pg = upstream();
+    format!(
+        "host={} port={} user={user} dbname={db}",
+        pg.ip(),
+        pg.port()
+    )
+}
+
+async fn connect(dsn: &str) -> Client {
+    let (client, connection) = tokio_postgres::connect(dsn, NoTls)
+        .await
+        .expect("connect to the test Postgres");
+    tokio::spawn(connection);
+    client
+}
+
+/// A new, empty database `db`, built from `setup`.
+async fn fresh(db: &str, setup: &str) -> Client {
+    let admin = connect(&dsn("postgres", "postgres")).await;
+    admin
+        .batch_execute(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
+        .await
+        .expect("drop");
+    admin
+        .batch_execute(&format!("CREATE DATABASE {db}"))
+        .await
+        .expect("create");
+    let client = connect(&dsn("postgres", db)).await;
+    client.batch_execute(setup).await.expect("setup");
+    client
+}
+
+async fn text(client: &Client, sql: &str) -> String {
+    let rows = client.query(sql, &[]).await.expect("query");
+    rows.iter()
+        .map(|r| {
+            r.get::<_, Option<String>>(0)
+                .unwrap_or_else(|| "NULL".into())
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// The awkward cases together: a foreign key, an ALWAYS identity, a
+/// generated column, a trigger that writes elsewhere, a mixed-case name in
+/// another schema, inheritance, a partitioned table and a free sequence.
+const SHOP: &str = r#"
+CREATE TABLE coupons (code text PRIMARY KEY, used boolean NOT NULL);
+CREATE TABLE redemptions (
+    id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    code text NOT NULL REFERENCES coupons (code),
+    shout text GENERATED ALWAYS AS (upper(code)) STORED
+);
+CREATE TABLE audit (n serial PRIMARY KEY, what text);
+CREATE FUNCTION log_it() RETURNS trigger LANGUAGE plpgsql AS
+  $$ BEGIN INSERT INTO audit (what) VALUES (NEW.code); RETURN NEW; END $$;
+CREATE TRIGGER log_it AFTER INSERT ON redemptions FOR EACH ROW EXECUTE FUNCTION log_it();
+CREATE SCHEMA shop;
+CREATE TABLE shop."Orders" (id serial PRIMARY KEY, "Qty" int);
+CREATE TABLE animals (name text);
+CREATE TABLE dogs (bark text) INHERITS (animals);
+CREATE TABLE events (day int, what text) PARTITION BY RANGE (day);
+CREATE TABLE events_low PARTITION OF events FOR VALUES FROM (0) TO (10);
+CREATE TABLE events_high PARTITION OF events FOR VALUES FROM (10) TO (100);
+CREATE SEQUENCE tickets;
+INSERT INTO coupons VALUES ('SAVE10', false), ('SAFE10', false);
+INSERT INTO redemptions (code) VALUES ('SAFE10');
+INSERT INTO shop."Orders" ("Qty") VALUES (3);
+INSERT INTO animals VALUES ('cat');
+INSERT INTO dogs VALUES ('rex', 'woof');
+INSERT INTO events VALUES (1, 'a'), (50, 'b');
+"#;
+
+/// What the app does in a run: change every table and sequence.
+const RUN: &str = r#"
+UPDATE coupons SET used = true;
+INSERT INTO redemptions (code) VALUES ('SAVE10'), ('SAVE10');
+INSERT INTO shop."Orders" ("Qty") VALUES (5);
+DELETE FROM animals;
+INSERT INTO events VALUES (2, 'c');
+SELECT nextval('tickets');
+"#;
+
+async fn everything(c: &Client) -> String {
+    let sql = [
+        "SELECT string_agg(code || used, ',' ORDER BY code) FROM coupons",
+        "SELECT string_agg(id || code || shout, ',' ORDER BY id) FROM redemptions",
+        "SELECT string_agg(n || what, ',' ORDER BY n) FROM audit",
+        r#"SELECT string_agg(id || ':' || "Qty", ',' ORDER BY id) FROM shop."Orders""#,
+        "SELECT string_agg(name, ',' ORDER BY name) FROM animals",
+        "SELECT string_agg(name || bark, ',') FROM dogs",
+        "SELECT string_agg(day || what, ',' ORDER BY day) FROM events",
+        // The next numbers each sequence hands out.
+        "SELECT nextval('tickets')::text || ',' || nextval('audit_n_seq') \
+         || ',' || nextval(pg_get_serial_sequence('redemptions', 'id'))",
+    ]
+    .join(" UNION ALL ");
+    text(c, &sql).await
+}
+
+#[tokio::test]
+async fn restore_puts_every_table_and_sequence_back() {
+    let db = "interleave_test_snapshot";
+    let app = fresh(db, SHOP).await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    let snapshot = Snapshot::take(&side, Duration::from_secs(5))
+        .await
+        .expect("take");
+    // `everything` itself calls nextval, so reset after each look.
+    let start = everything(&app).await;
+    snapshot
+        .restore(&side)
+        .await
+        .expect("restore after the read");
+    let before = text(&app, "SELECT count(*)::text FROM audit").await;
+
+    for _ in 0..2 {
+        app.batch_execute(RUN).await.expect("run");
+        assert_ne!(everything(&app).await, start);
+        snapshot.restore(&side).await.expect("restore");
+        // The trigger did not fire during the restore: audit is as it was.
+        assert_eq!(text(&app, "SELECT count(*)::text FROM audit").await, before);
+        assert_eq!(everything(&app).await, start);
+        snapshot.restore(&side).await.expect("restore");
+    }
+    snapshot.remove(&side).await.expect("remove");
+    assert_eq!(
+        text(
+            &app,
+            "SELECT count(*)::text FROM pg_namespace WHERE nspname = 'interleave_snapshot'"
+        )
+        .await,
+        "0"
+    );
+}
+
+#[tokio::test]
+async fn state_reads_each_table_once_and_marks_sequence_columns() {
+    let db = "interleave_test_state";
+    let _app = fresh(db, SHOP).await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    let snapshot = Snapshot::take(&side, Duration::from_secs(5))
+        .await
+        .expect("take");
+    let state = snapshot.state(&side).await.expect("state");
+    let names: Vec<&str> = state.tables.keys().map(String::as_str).collect();
+    // No partitions on their own, and nothing from the snapshot schema.
+    assert_eq!(
+        names,
+        [
+            "animals",
+            "audit",
+            "coupons",
+            "dogs",
+            "events",
+            "redemptions",
+            "shop.Orders"
+        ]
+    );
+    // `animals` holds only its own row; the dog is read once, under `dogs`.
+    assert_eq!(state.tables["animals"].rows, [[Some("cat".to_string())]]);
+    assert_eq!(state.tables["events"].rows.len(), 2);
+    let r = &state.tables["redemptions"];
+    assert_eq!(r.columns, ["id", "code", "shout"]);
+    assert_eq!(r.from_sequence, [true, false, false]);
+    assert_eq!(
+        r.rows,
+        [[
+            Some("1".into()),
+            Some("SAFE10".into()),
+            Some("SAFE10".into())
+        ]]
+    );
+    assert_eq!(state.tables["shop.Orders"].from_sequence, [true, false]);
+    snapshot.remove(&side).await.expect("remove");
+}
+
+#[tokio::test]
+async fn take_replaces_a_snapshot_left_by_a_stopped_run() {
+    let db = "interleave_test_leftover";
+    let app = fresh(
+        db,
+        "CREATE TABLE t (x int); INSERT INTO t VALUES (1);\
+         CREATE SCHEMA interleave_snapshot; CREATE TABLE interleave_snapshot.t0 (junk text);",
+    )
+    .await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    let snapshot = Snapshot::take(&side, Duration::from_secs(5))
+        .await
+        .expect("take");
+    app.batch_execute("INSERT INTO t VALUES (2)").await.unwrap();
+    snapshot.restore(&side).await.expect("restore");
+    assert_eq!(
+        text(&app, "SELECT string_agg(x::text, ',') FROM t").await,
+        "1"
+    );
+}
+
+/// The app keeps a transaction open on a table: the reset gives up after its
+/// lock timeout instead of hanging, and changes nothing.
+#[tokio::test]
+async fn a_reset_blocked_by_the_app_fails_after_its_timeout() {
+    let db = "interleave_test_blocked";
+    let app = fresh(db, "CREATE TABLE t (x int); INSERT INTO t VALUES (1);").await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    let snapshot = Snapshot::take(&side, Duration::from_millis(200))
+        .await
+        .expect("take");
+    app.batch_execute("INSERT INTO t VALUES (2); BEGIN; SELECT * FROM t;")
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let err = snapshot.restore(&side).await.expect_err("blocked");
+    assert!(err.contains("lock timeout"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    app.batch_execute("COMMIT").await.unwrap();
+    assert_eq!(
+        text(&app, "SELECT string_agg(x::text, ',' ORDER BY x) FROM t").await,
+        "1,2"
+    );
+    // The side connection still works after the failed reset.
+    snapshot.restore(&side).await.expect("restore");
+    assert_eq!(
+        text(&app, "SELECT string_agg(x::text, ',') FROM t").await,
+        "1"
+    );
+}
+
+#[tokio::test]
+async fn take_needs_a_superuser() {
+    let db = "interleave_test_nosuper";
+    let app = fresh(db, "CREATE TABLE t (x int);").await;
+    app.batch_execute(
+        "DO $$ BEGIN CREATE ROLE interleave_plain LOGIN; \
+         EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
+    )
+    .await
+    .unwrap();
+    let side = Db::connect(&dsn("interleave_plain", db))
+        .await
+        .expect("connect");
+    let err = Snapshot::take(&side, Duration::from_secs(1))
+        .await
+        .expect_err("not a superuser");
+    assert!(err.contains("superuser"), "{err}");
+}
+
+#[tokio::test]
+async fn invariants_are_true_only_for_true() {
+    let db = "interleave_test_invariants";
+    let _app = fresh(db, "CREATE TABLE t (x int); INSERT INTO t VALUES (1);").await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    let got = side
+        .invariants(&[
+            "SELECT count(*) = 1 FROM t".into(),
+            "SELECT count(*) = 2 FROM t".into(),
+            "SELECT NULL::boolean".into(),
+            "SELECT x = 1 FROM t WHERE false".into(),
+            "SELECT nope FROM t".into(),
+        ])
+        .await;
+    assert_eq!(got[..4], [Ok(true), Ok(false), Ok(false), Ok(false)]);
+    assert!(
+        got[4].as_ref().is_err_and(|e| e.contains("nope")),
+        "{got:?}"
+    );
+}
