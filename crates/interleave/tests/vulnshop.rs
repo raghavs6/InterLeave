@@ -785,15 +785,15 @@ async fn invariant(db: &str, sql: &str) -> bool {
         .get(0)
 }
 
-/// Phase 5, end to end with the real binaries: record vulnshop, analyze,
-/// then `interleave attack` sends each candidate's pair through the gate.
-/// Three runs (start spreads 0, 50 and 100 ms), each from fresh data. Every
-/// run: the racy `/redeem`, `/buy` and `/transfer` break their invariants;
-/// every safe twin keeps its own; the FOR UPDATE and unique-index twins are
-/// released by the lock watcher, never by the timeout (D-111..D-118).
+/// Phase 6, end to end with the real binaries: record vulnshop, analyze,
+/// then `interleave attack` judges each candidate (D-121..D-125). Three runs
+/// (start spreads 0, 50 and 100 ms). Every run: `/redeem`, `/buy` and
+/// `/transfer` are race bugs; every safe twin is safe; `/oncall/leave` is
+/// safe too, because two copies of one doctor cannot break the rota (D-118).
+/// The exit code is 1, and the data is back at its start state afterwards.
 #[cfg(unix)]
 #[tokio::test]
-async fn attack_breaks_each_planted_bug_on_every_run() {
+async fn attack_proves_each_planted_bug_on_every_run() {
     let db = "vulnshop_test_attack";
     fresh_db(db).await;
     let dir = std::env::temp_dir().join(format!("interleave-attack-e2e-{}", std::process::id()));
@@ -804,6 +804,13 @@ async fn attack_breaks_each_planted_bug_on_every_run() {
         dir.join("candidates.json"),
     );
     record_vulnshop(db, &trace, &scenario).await;
+    // The scenario's invariants, written by hand (D-010).
+    let invariants = std::fs::read_to_string(format!("{APP_DIR}/scenario.example.yaml"))
+        .expect("read the example scenario");
+    let invariants = &invariants[invariants.find("\ninvariants:").expect("invariants") + 1..];
+    let recorded = std::fs::read_to_string(&scenario).expect("read the scenario");
+    std::fs::write(&scenario, recorded.replace("invariants: []\n", invariants))
+        .expect("write the invariants");
     let analyze = Command::new(env!("CARGO_BIN_EXE_interleave"))
         .arg("analyze")
         .arg("--trace")
@@ -815,15 +822,27 @@ async fn attack_breaks_each_planted_bug_on_every_run() {
         .output()
         .await
         .expect("run interleave analyze");
-    assert!(analyze.status.success());
+    assert!(
+        analyze.status.success(),
+        "{}",
+        String::from_utf8_lossy(&analyze.stderr)
+    );
 
+    let pg = upstream();
+    let dsn = format!(
+        "host={} port={} user=postgres dbname={db}",
+        pg.ip(),
+        pg.port()
+    );
     for spread in ["0", "50", "100"] {
         fresh_db(db).await;
         let (sql_port, app_port) = (free_port(), free_port());
+        let report = dir.join(format!("report-{spread}.json"));
         let attack = Command::new(env!("CARGO_BIN_EXE_interleave"))
             .args(["attack", "--listen", &format!("127.0.0.1:{sql_port}")])
             .arg("--upstream")
-            .arg(upstream().to_string())
+            .arg(pg.to_string())
+            .args(["--db", &dsn])
             .args(["--app", &format!("127.0.0.1:{app_port}")])
             .arg("--candidates")
             .arg(&candidates)
@@ -831,6 +850,10 @@ async fn attack_breaks_each_planted_bug_on_every_run() {
             .arg(&scenario)
             .arg("--trace")
             .arg(dir.join("attack-trace.jsonl"))
+            .arg("--report-json")
+            .arg(&report)
+            .arg("--report-md")
+            .arg(dir.join("report.md"))
             .args(["--spread-ms", spread, "--app-wait", "20"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -840,83 +863,70 @@ async fn attack_breaks_each_planted_bug_on_every_run() {
         // Give the proxy a moment to bind; the app's pool connects at start.
         tokio::time::sleep(Duration::from_millis(300)).await;
         let _app = start_app(([127, 0, 0, 1], sql_port).into(), app_port, Some(db));
-        let out = tokio::time::timeout(Duration::from_secs(60), attack.wait_with_output())
+        let out = tokio::time::timeout(Duration::from_secs(90), attack.wait_with_output())
             .await
-            .expect("attack finished within 60 s")
+            .expect("attack finished within 90 s")
             .expect("attack ran");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success(),
-            "spread {spread}: {}",
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "spread {spread}: a race bug exits 1\n{stdout}\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let gates: Vec<&str> = stdout
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("gate: "))
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report).expect("read report.json"))
+                .expect("report.json is JSON");
+        let got: Vec<(String, String, String)> = json["candidates"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .map(|c| {
+                let path = c["path"].as_str().unwrap_or_default();
+                let endpoint = path.split('?').next().unwrap_or_default().to_string();
+                (
+                    endpoint,
+                    c["verdict"].as_str().unwrap_or_default().to_string(),
+                    c["gated"]["release"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            })
             .collect();
-        let released = |line: &str| {
-            if line.ends_with("when the second reached the write") {
-                "second"
-            } else if line.ends_with("waited on its lock") {
-                "lock"
-            } else {
-                "other"
+        let want = [
+            ("/redeem", "race", "second_copy"),
+            ("/redeem_safe", "safe", "lock_wait"),
+            ("/buy", "race", "second_copy"),
+            ("/buy_safe", "safe", "lock_wait"),
+            ("/transfer", "race", "second_copy"),
+            ("/oncall/leave", "safe", "second_copy"),
+            ("/oncall/leave_safe", "safe", "second_copy"),
+        ]
+        .map(|(e, v, r)| (e.to_string(), v.to_string(), r.to_string()));
+        assert_eq!(got, want, "spread {spread}:\n{stdout}");
+        // Each race is proved by its own invariant.
+        for c in json["candidates"].as_array().expect("candidates") {
+            if c["verdict"] == "race" {
+                assert_eq!(
+                    c["proof"]["invariants_failed"].as_array().map(Vec::len),
+                    Some(1),
+                    "spread {spread}: {c}"
+                );
             }
-        };
-        let got: Vec<_> = gates.iter().map(|l| released(l)).collect();
-        assert_eq!(
-            got,
-            [
-                "second", "lock", "second", "lock", "second", "second", "second"
-            ],
-            "spread {spread}:\n{stdout}"
-        );
-
-        let check = [
-            (
-                "SELECT count(*) <= 1 FROM redemptions WHERE code = 'SAVE10'",
-                false,
-            ),
-            (
-                "SELECT count(*) <= 1 FROM redemptions_safe WHERE code = 'SAFE10'",
-                true,
-            ),
-            (
-                "SELECT stock >= 0 AND stock + (SELECT count(*) FROM orders WHERE product_id = 1) = 1 FROM products WHERE id = 1",
-                false,
-            ),
-            (
-                "SELECT stock >= 0 AND stock + (SELECT count(*) FROM orders WHERE product_id = 2) = 1 FROM products WHERE id = 2",
-                true,
-            ),
-            (
-                "SELECT sum(balance) = 100 AND min(balance) >= 0 FROM accounts WHERE id IN (1, 2)",
-                false,
-            ),
-            // Not attacked (no read): untouched.
-            (
-                "SELECT sum(balance) = 100 AND min(balance) >= 0 FROM accounts WHERE id IN (3, 4)",
-                true,
-            ),
-            // Write skew needs two *different* doctors leaving at once. Two
-            // copies of `doctor=1` cannot break it, so the racy one holds too.
-            // Phase 6 must pair different requests for this bug (open question).
-            (
-                "SELECT count(*) >= 1 FROM doctors WHERE shift = 'racy' AND on_call",
-                true,
-            ),
-            (
-                "SELECT count(*) >= 1 FROM doctors WHERE shift = 'safe' AND on_call",
-                true,
-            ),
-        ];
-        for (sql, holds) in check {
-            assert_eq!(
-                invariant(db, sql).await,
-                holds,
-                "spread {spread}: {sql}\n{stdout}"
-            );
         }
+        // The attack put the start data back and dropped its copy.
+        for line in invariants.lines().filter_map(|l| l.strip_prefix("- ")) {
+            let sql = line.trim_matches('"');
+            assert!(invariant(db, sql).await, "spread {spread}: {sql}");
+        }
+        assert!(
+            !invariant(
+                db,
+                "SELECT count(*) > 0 FROM pg_namespace WHERE nspname = 'interleave_snapshot'"
+            )
+            .await
+        );
     }
     std::fs::remove_dir_all(&dir).ok();
 }

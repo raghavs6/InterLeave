@@ -258,6 +258,13 @@ pub fn judge(
             Verdict::Inconclusive,
             "a copy in the gated run got no answer".to_string(),
         )
+    } else if outcome.release == Some(Release::LockWait) {
+        (
+            Verdict::Safe,
+            "the second copy waited on the first copy's lock, and the data matches one \
+             after the other"
+                .to_string(),
+        )
     } else {
         (
             Verdict::Safe,
@@ -265,6 +272,15 @@ pub fn judge(
                 .to_string(),
         )
     };
+    if verdict == Verdict::Safe && sorted(&gated.answers) != sorted(&serial[0].answers) {
+        // Not proof: a different answer can be fine. But it is worth a look.
+        notes.push(format!(
+            "together the answers are {}, one after the other {}; the data is the same, so \
+             this is not proof",
+            answers(&gated.answers),
+            answers(&serial[0].answers)
+        ));
+    }
     Judged {
         serial: serial.iter().map(|r| r.answers.clone()).collect(),
         gated: Some(Gated {
@@ -278,6 +294,12 @@ pub fn judge(
         fix: (verdict == Verdict::Race).then(|| fix(facts.protection)),
         ..facts.judged(verdict, why)
     }
+}
+
+fn sorted(answers: &[Answer; 2]) -> Vec<String> {
+    let mut out: Vec<String> = answers.iter().map(Answer::to_string).collect();
+    out.sort();
+    out
 }
 
 /// Compare the gated state with the first serial state, table by table
@@ -473,13 +495,18 @@ pub fn summary(report: &Report) -> String {
             }
             for t in &c.proof.tables_changed {
                 out += &format!(
-                    "   {}: {} rows one after the other, {} together\n",
-                    t.table, t.serial_rows, t.gated_rows
+                    "   {}: {} one after the other, {} together\n",
+                    t.table,
+                    rows(t.serial_rows),
+                    rows(t.gated_rows)
                 );
             }
             if let Some(fix) = &c.fix {
                 out += &format!("   fix: {fix}\n");
             }
+        }
+        for note in &c.notes {
+            out += &format!("   note: {note}\n");
         }
     }
     out + &totals(report)
@@ -518,8 +545,10 @@ pub fn markdown(report: &Report) -> String {
             }
             for t in &c.proof.tables_changed {
                 out += &format!(
-                    "- `{}`: {} rows one after the other, {} rows in the gated run\n",
-                    t.table, t.serial_rows, t.gated_rows
+                    "- `{}`: {} one after the other, {} in the gated run\n",
+                    t.table,
+                    rows(t.serial_rows),
+                    rows(t.gated_rows)
                 );
                 for row in &t.only_gated {
                     out += &format!("  - only in the gated run: `{row}`\n");
@@ -544,6 +573,14 @@ pub fn markdown(report: &Report) -> String {
         out += "\n";
     }
     out
+}
+
+fn rows(n: usize) -> String {
+    if n == 1 {
+        "1 row".into()
+    } else {
+        format!("{n} rows")
+    }
 }
 
 fn capitalize(s: &str) -> String {
@@ -801,7 +838,7 @@ mod tests {
              \x20  answers: one after the other 200, 409; together 200, 200\n\
              \x20  gate: held the first copy 4 ms; released when the second reached the write\n\
              \x20  broken: SELECT count(*) <= 1 FROM redemptions\n\
-             \x20  redemptions: 1 rows one after the other, 2 together\n\
+             \x20  redemptions: 1 row one after the other, 2 rows together\n\
              \x20  fix: Lock the row you read with SELECT ... FOR UPDATE, or check and write in \
              one statement (UPDATE ... WHERE <the check>).\n\
              2. inconclusive: POST /redeem?code=SAVE10  (table coupons): not attacked: why\n\

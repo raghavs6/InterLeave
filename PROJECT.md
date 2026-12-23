@@ -29,10 +29,10 @@ driver ──HTTP──> [record: HTTP proxy] ──> your app ──SQL, :6432�
                                                                    ├─ protocol decoder
                                                                    ├─ gate (hold / release)
                                                                    └─ tracer ──> trace.jsonl
-trace.jsonl ──> analyzer ──> candidates.json ──> gate rules ──> oracle (reset, A;B, B;A, gated run) ──> report, exit code
+trace.jsonl ──> analyzer ──> candidates.json ──> gate rules ──> verdict (reset, A;B twice, gated run) ──> report, exit code
 ```
 
-One run: **capture** each request alone and tag its SQL; **analyze** each request for a read of a table and a later write of the same table (row locks and isolation levels are labels; only the attack decides); **attack** with two copies of a request, holding the first copy before its write until the second copy reaches the same write (both reads are then done); **release** A (at once if B waits on A's lock, seen through `pg_blocking_pids`); **check** by comparing the gated result with both serial orders and the invariants.
+One run: **capture** each request alone and tag its SQL; **analyze** each request for a read of a table and a later write of the same table (row locks and isolation levels are labels; only the attack decides); **attack** with two copies of a request, holding the first copy before its write until the second copy reaches the same write (both reads are then done); **release** A (at once if B waits on A's lock, seen through `pg_blocking_pids`); **check** by comparing the gated result with the serial result and the invariants. A and B are copies of one request, so A;B and B;A are the same run; a second serial run finds the columns that change on their own, like timestamps, so the compare ignores them (D-121, D-122).
 
 Stack: Rust (Tokio, hand-written protocol decoding, `pg_query`, `tokio-postgres`, `hyper`, `clap`, `serde`). Python FastAPI only for the example app.
 
@@ -42,8 +42,8 @@ Stack: Rust (Tokio, hand-written protocol decoding, `pg_query`, `tokio-postgres`
 2. vulnshop: four planted bugs, each with a safe twin (D-064). **Done.**
 3. `interleave record`: HTTP proxy, one request at a time, SQL tagged by request, `scenario.yaml`. **Done.**
 4. Analyzer: `interleave analyze` parses each statement with `pg_query` and lists each request that reads a table and later writes it, with the hold point, in `candidates.json` (D-102). **Done.**
-5. Gate: `interleave attack` sends two copies of each candidate; the gate holds the first before its write; release when the second copy reaches the write, on a lock wait, or on a timeout (D-111). **In progress.**
-6. Oracle and report: reset, two serial runs, one gated run, compare.
+5. Gate: `interleave attack` sends two copies of each candidate; the gate holds the first before its write; release when the second copy reaches the write, on a lock wait, or on a timeout (D-111). **Done.**
+6. Verdict and report: InterLeave saves the start data and resets it in place (D-120), runs two serial runs and one gated run, compares, writes `report.md` and `report.json`, and exits 1 on a race bug (D-121..D-125). **Done.**
 7. Finer analyzer, only if false candidates show up on real apps: columns and keys, and pairs of different requests (D-102).
 8. Setup helpers: `init`, Docker service, login reuse, risk ranking.
 9. Benchmarks and corpus: proxy overhead with pgbench; gated versus 200 ungated runs.
