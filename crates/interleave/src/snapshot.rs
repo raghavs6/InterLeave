@@ -1,0 +1,307 @@
+//! Save the start data once, put it back before each run, and read the data
+//! after a run (phase 6, D-120, D-122).
+//!
+//! All of it goes over one side connection, straight to Postgres, never
+//! through the proxy: setup SQL stays out of the trace (D-069). The app's
+//! pooled connections stay open, because the data is reset in place (D-070).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use tokio::task::JoinHandle;
+use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
+
+/// The schema that holds the copy of the start data.
+const SCHEMA: &str = "interleave_snapshot";
+
+/// Every table InterLeave saves and compares: ordinary and partitioned
+/// tables in user schemas (a partition is saved through its parent). For each
+/// column: its name, its quoted name, whether it is generated (it cannot be
+/// inserted), and whether it is unstable: its value comes from a sequence or
+/// is a time, so it can differ from run to run with no race (D-122).
+const TABLES: &str = "
+SELECT format('%I.%I', n.nspname, c.relname),
+       CASE WHEN c.relkind = 'p' THEN '' ELSE 'ONLY ' END || format('%I.%I', n.nspname, c.relname),
+       CASE WHEN n.nspname = 'public' THEN c.relname::text
+            ELSE n.nspname || '.' || c.relname END,
+       coalesce(array_agg(a.attname::text ORDER BY a.attnum)
+                FILTER (WHERE a.attnum IS NOT NULL), '{}'),
+       coalesce(array_agg(quote_ident(a.attname) ORDER BY a.attnum)
+                FILTER (WHERE a.attnum IS NOT NULL), '{}'),
+       coalesce(array_agg(a.attgenerated <> '' ORDER BY a.attnum)
+                FILTER (WHERE a.attnum IS NOT NULL), '{}'),
+       coalesce(array_agg(a.attidentity <> ''
+                          OR coalesce(pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval(%', false)
+                          OR a.atttypid IN ('timestamp'::regtype, 'timestamptz'::regtype,
+                                            'time'::regtype, 'timetz'::regtype)
+                          ORDER BY a.attnum)
+                FILTER (WHERE a.attnum IS NOT NULL), '{}')
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
+WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition
+  AND n.nspname NOT IN ('information_schema', 'interleave_snapshot')
+  AND n.nspname NOT LIKE 'pg\\_%'
+GROUP BY n.nspname, c.relname, c.relkind
+ORDER BY 1";
+
+/// One `setval` per sequence in user schemas, so a reset also resets the
+/// numbers that `serial` and identity columns hand out. `last_value` is NULL
+/// for a sequence that was never used: it then starts again at its start.
+const SEQUENCES: &str = "
+SELECT format('SELECT setval(%L, %s, %s);',
+              format('%I.%I', schemaname, sequencename),
+              coalesce(last_value, start_value),
+              CASE WHEN last_value IS NULL THEN 'false' ELSE 'true' END)
+FROM pg_sequences
+WHERE schemaname NOT IN ('information_schema', 'interleave_snapshot')
+  AND schemaname NOT LIKE 'pg\\_%'
+ORDER BY schemaname, sequencename";
+
+/// A side connection to the app's database, as a superuser (D-120). The task
+/// that drives the socket belongs to this value and stops when it is dropped.
+pub struct Db {
+    client: Client,
+    driver: JoinHandle<()>,
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+impl Db {
+    pub async fn connect(dsn: &str) -> Result<Db, String> {
+        let (client, connection) = tokio_postgres::connect(dsn, NoTls)
+            .await
+            .map_err(|e| format!("cannot connect to --db ({dsn}): {e}"))?;
+        let driver = tokio::spawn(async move {
+            // It ends on its own when the client is gone or the socket fails;
+            // a failed socket shows up as an error on the next query.
+            let _ = connection.await;
+        });
+        Ok(Db { client, driver })
+    }
+
+    /// Run the scenario's invariants. `true` only if the first column of the
+    /// first row is the boolean true; an error is kept as text.
+    pub async fn invariants(&self, invariants: &[String]) -> Vec<Result<bool, String>> {
+        let mut out = Vec::new();
+        for sql in invariants {
+            out.push(match self.client.simple_query(sql).await {
+                Ok(messages) => Ok(first_value(&messages) == Some("t")),
+                Err(e) => Err(db_error(&e)),
+            });
+        }
+        out
+    }
+}
+
+/// One saved table.
+#[derive(Debug, Clone)]
+struct Table {
+    /// Quoted, with its schema: `public."Orders"`.
+    name: String,
+    /// What a SELECT reads: `ONLY name`, so a table that others inherit from
+    /// is not read twice. A partitioned table is read whole, through its parent.
+    source: String,
+    /// For people: `orders`, or `shop.orders` outside `public`.
+    label: String,
+    columns: Vec<String>,
+    quoted: Vec<String>,
+    generated: Vec<bool>,
+    unstable: Vec<bool>,
+}
+
+impl Table {
+    /// The columns a restore inserts: all but generated ones.
+    fn insertable(&self) -> String {
+        self.quoted
+            .iter()
+            .zip(&self.generated)
+            .filter(|(_, generated)| !**generated)
+            .map(|(q, _)| q.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The start data, saved in the database. Made once per attack.
+#[derive(Debug)]
+pub struct Snapshot {
+    tables: Vec<Table>,
+    /// The whole reset, as one simple Query: Postgres runs it as one
+    /// transaction, so a failed reset changes nothing.
+    restore: String,
+}
+
+/// The data after one run: each table's rows, as Postgres prints them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct State {
+    pub tables: BTreeMap<String, Rows>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rows {
+    pub columns: Vec<String>,
+    /// Columns whose value can differ from run to run with no race: from a
+    /// sequence (serial, identity), or a timestamp or time. The compare
+    /// ignores them (D-122).
+    pub unstable: Vec<bool>,
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+impl Snapshot {
+    /// Save every user table and sequence. A schema left by an earlier run
+    /// that stopped early is replaced. `lock_timeout` bounds each reset's
+    /// wait for the app's locks.
+    pub async fn take(db: &Db, lock_timeout: Duration) -> Result<Snapshot, String> {
+        // A restore turns off foreign keys and triggers for its own
+        // transaction. Check now that this login may, not at the first reset.
+        // A Query with two statements runs as one transaction, so nothing stays set.
+        db.client
+            .batch_execute("SET session_replication_role = replica; RESET session_replication_role")
+            .await
+            .map_err(|e| {
+                format!(
+                    "--db must be a superuser, to reset without firing the app's \
+                     triggers: {}",
+                    db_error(&e)
+                )
+            })?;
+        let rows = db
+            .client
+            .query(TABLES, &[])
+            .await
+            .map_err(|e| format!("cannot list the tables: {}", db_error(&e)))?;
+        let tables: Vec<Table> = rows
+            .iter()
+            .map(|r| Table {
+                name: r.get(0),
+                source: r.get(1),
+                label: r.get(2),
+                columns: r.get(3),
+                quoted: r.get(4),
+                generated: r.get(5),
+                unstable: r.get(6),
+            })
+            .collect();
+        let mut save = format!("DROP SCHEMA IF EXISTS {SCHEMA} CASCADE; CREATE SCHEMA {SCHEMA};");
+        let mut restore = format!(
+            "SET LOCAL session_replication_role = replica; SET LOCAL lock_timeout = {};",
+            lock_timeout.as_millis().max(1)
+        );
+        if !tables.is_empty() {
+            let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
+            restore += &format!("TRUNCATE {};", names.join(", "));
+        }
+        for (i, t) in tables.iter().enumerate() {
+            let columns = t.insertable();
+            save += &format!(
+                "CREATE TABLE {SCHEMA}.t{i} AS SELECT {columns} FROM {};",
+                t.source
+            );
+            // A table with no columns takes no column list.
+            let list = if columns.is_empty() {
+                String::new()
+            } else {
+                format!("({columns}) ")
+            };
+            restore += &format!(
+                "INSERT INTO {} {list}OVERRIDING SYSTEM VALUE SELECT * FROM {SCHEMA}.t{i};",
+                t.name
+            );
+        }
+        let sequences = db
+            .client
+            .query(SEQUENCES, &[])
+            .await
+            .map_err(|e| format!("cannot list the sequences: {}", db_error(&e)))?;
+        for row in &sequences {
+            restore += &row.get::<_, String>(0);
+        }
+        db.client
+            .simple_query(&save)
+            .await
+            .map_err(|e| format!("cannot save the start data: {}", db_error(&e)))?;
+        Ok(Snapshot { tables, restore })
+    }
+
+    /// Put the start data back, in one transaction.
+    pub async fn restore(&self, db: &Db) -> Result<(), String> {
+        db.client
+            .simple_query(&self.restore)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("cannot reset the data: {}", db_error(&e)))
+    }
+
+    /// Remove the saved copy. Call after the last restore.
+    pub async fn remove(&self, db: &Db) -> Result<(), String> {
+        db.client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS {SCHEMA} CASCADE"))
+            .await
+            .map_err(|e| format!("cannot drop {SCHEMA}: {}", db_error(&e)))
+    }
+
+    /// Read every saved table, all columns as text.
+    pub async fn state(&self, db: &Db) -> Result<State, String> {
+        let mut state = State::default();
+        for t in &self.tables {
+            let rows = if t.quoted.is_empty() {
+                // `SELECT FROM t` has no columns to read; count the rows.
+                let count = db
+                    .client
+                    .query_one(&format!("SELECT count(*) FROM {}", t.source), &[])
+                    .await
+                    .map_err(|e| format!("cannot read {}: {}", t.label, db_error(&e)))?
+                    .get::<_, i64>(0);
+                vec![Vec::new(); usize::try_from(count).unwrap_or(0)]
+            } else {
+                let sql = format!("SELECT {} FROM {}", t.quoted.join(", "), t.source);
+                let messages = db
+                    .client
+                    .simple_query(&sql)
+                    .await
+                    .map_err(|e| format!("cannot read {}: {}", t.label, db_error(&e)))?;
+                messages
+                    .iter()
+                    .filter_map(|m| match m {
+                        SimpleQueryMessage::Row(row) => Some(
+                            (0..row.len())
+                                .map(|i| row.get(i).map(str::to_owned))
+                                .collect(),
+                        ),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            state.tables.insert(
+                t.label.clone(),
+                Rows {
+                    columns: t.columns.clone(),
+                    unstable: t.unstable.clone(),
+                    rows,
+                },
+            );
+        }
+        Ok(state)
+    }
+}
+
+fn first_value(messages: &[SimpleQueryMessage]) -> Option<&str> {
+    messages.iter().find_map(|m| match m {
+        SimpleQueryMessage::Row(row) => row.get(0),
+        _ => None,
+    })
+}
+
+/// Postgres's own message, not tokio-postgres's "db error" wrapper.
+fn db_error(e: &tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(db) => format!("{} ({})", db.message(), db.code().code()),
+        None => e.to_string(),
+    }
+}

@@ -229,3 +229,70 @@ async fn serve_stops_on_shutdown_with_open_connection() {
     assert!(failed.try_recv().is_err(), "no connection error expected");
     let _ = std::fs::remove_file(&trace);
 }
+
+/// A signal during `attack` gives no verdict, so it must not look like a pass
+/// in CI: exit 2 (D-123). Here the app never comes up; the signal comes while
+/// `attack` waits for it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_signal_during_attack_exits_2() {
+    let base = temp_trace("attack-signal");
+    let candidates = base.with_extension("json");
+    let scenario = base.with_extension("yaml");
+    std::fs::write(
+        &candidates,
+        r#"{"version":1,"candidates":[],"skipped":{"untagged":0,"no_scenario":[],"unparsed":[]}}"#,
+    )
+    .expect("write candidates");
+    std::fs::write(
+        &scenario,
+        "version: 1\napp: 127.0.0.1:9\nrequests: []\ninvariants: []\n",
+    )
+    .expect("write scenario");
+    let mut attack = Command::new(env!("CARGO_BIN_EXE_interleave"))
+        .args(["attack", "--listen", "127.0.0.1:0", "--upstream"])
+        .arg(upstream().to_string())
+        .args(["--db", "dbname=postgres", "--app", "127.0.0.1:9"])
+        .arg("--candidates")
+        .arg(&candidates)
+        .arg("--scenario")
+        .arg(&scenario)
+        .arg("--trace")
+        .arg(&base)
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start interleave attack");
+    let mut stderr = BufReader::new(attack.stderr.take().expect("stderr is piped")).lines();
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(5), stderr.next_line())
+            .await
+            .expect("attack started in time")
+            .expect("read stderr")
+            .expect("attack printed its address before it exited");
+        if line.starts_with("interleave: listening on ") {
+            break;
+        }
+    }
+    let pid = attack.id().expect("attack is running").to_string();
+    let kill = Command::new("kill")
+        .args(["-INT", &pid])
+        .status()
+        .await
+        .expect("run kill");
+    assert!(kill.success());
+    let mut rest = Vec::new();
+    while let Ok(Some(line)) = stderr.next_line().await {
+        rest.push(line);
+    }
+    let status = tokio::time::timeout(Duration::from_secs(5), attack.wait())
+        .await
+        .expect("attack stopped within 5 s")
+        .expect("wait for attack");
+    assert_eq!(status.code(), Some(2), "{rest:?}");
+    assert!(
+        rest.iter()
+            .any(|l| l.contains("stopped by a signal before the verdict")),
+        "{rest:?}"
+    );
+}

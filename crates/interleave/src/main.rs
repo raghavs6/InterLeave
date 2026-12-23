@@ -1,24 +1,48 @@
+use std::process::ExitCode;
+
 use clap::Parser;
 use interleave::{AnalyzeArgs, AttackArgs, Cli, Command, ProxyArgs, RecordArgs};
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> ExitCode {
     let cli = Cli::parse();
-    match cli.command {
+    let result = match cli.command {
         Command::Proxy(args) => run_proxy(args).await,
         Command::Record(args) => run_record(args).await,
         Command::Analyze(args) => run_analyze(args),
-        Command::Attack(args) => run_attack(args).await,
+        // Its own exit codes: 1 is a proved race bug, so a tool error is 2 (D-123).
+        Command::Attack(args) => {
+            return match run_attack(args).await {
+                Ok(true) => ExitCode::from(1),
+                Ok(false) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("interleave: {e}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            // The same words Rust prints when `main` returns an error.
+            eprintln!("Error: {e:?}");
+            ExitCode::FAILURE
+        }
     }
 }
 
-/// Run the SQL proxy with the gate, wait for the app, send each candidate's
-/// pair, print what happened, and stop. SIGINT or SIGTERM stops it early.
-async fn run_attack(args: AttackArgs) -> Result<(), Box<dyn std::error::Error>> {
+/// Run the SQL proxy with the gate, wait for the app, save the start data,
+/// judge each candidate, write the reports, put the start data back, and
+/// stop. SIGINT or SIGTERM stops it early: the data is still put back, and
+/// there is no verdict (an error, exit 2).
+/// `Ok(true)` if a race bug was proved.
+async fn run_attack(args: AttackArgs) -> Result<bool, Box<dyn std::error::Error>> {
     let candidates = interleave::load_candidates(&args.candidates)?;
     let scenario = interleave::Scenario::load(&args.scenario)
         .map_err(|e| format!("{}: {e}", args.scenario.display()))?;
     let signal = shutdown_signal()?;
+    tokio::pin!(signal);
     let listener = interleave::bind(args.listen).await?;
     let (trace, events) = interleave::trace_channel();
     let writer = interleave::spawn_writer(&args.trace, events)?;
@@ -28,14 +52,9 @@ async fn run_attack(args: AttackArgs) -> Result<(), Box<dyn std::error::Error>> 
             eprintln!("interleave: conn {} from {}: {}", e.conn, e.peer, e.error);
         }
     });
+    // The lock watcher uses the same login as the resets: one flag (D-125).
     let monitor = interleave::Monitor {
-        dsn: args.monitor.clone().unwrap_or_else(|| {
-            format!(
-                "host={} port={} user=postgres dbname=postgres",
-                args.upstream.ip(),
-                args.upstream.port()
-            )
-        }),
+        dsn: args.db.clone(),
         poll: std::time::Duration::from_millis(args.lock_poll_ms.max(1)),
     };
     let gate = interleave::Gate::new(args.hold_timeout, Some(monitor));
@@ -57,17 +76,50 @@ async fn run_attack(args: AttackArgs) -> Result<(), Box<dyn std::error::Error>> 
         only: args.only,
         spread: std::time::Duration::from_millis(args.spread_ms),
         answer_timeout: args.answer_timeout,
+        hold_timeout: args.hold_timeout,
     };
-    let driver = async {
-        interleave::wait_for_app(args.app, args.app_wait).await?;
-        Ok::<_, std::io::Error>(
-            interleave::run_attack(&candidates, &scenario, &gate, &config).await,
-        )
+    // Snapshot after the app is up: an app may write at start (migrations, seeds).
+    let setup = async {
+        interleave::wait_for_app(args.app, args.app_wait)
+            .await
+            .map_err(|e| e.to_string())?;
+        let db = interleave::Db::connect(&args.db).await?;
+        let snapshot = interleave::Snapshot::take(&db, args.reset_timeout).await?;
+        Ok::<_, String>((db, snapshot))
     };
-    let results = tokio::select! {
-        results = driver => Some(results),
-        () = signal => None,
+    let ready = tokio::select! {
+        ready = setup => Some(ready),
+        () = &mut signal => None,
     };
+    // A stop by a signal gives no verdict: exit 2, so CI never reads it as a pass.
+    let stopped = || Err("stopped by a signal before the verdict".to_string());
+    let mut outcome: Result<interleave::Report, String> = stopped();
+    match ready {
+        None => {}
+        Some(Err(e)) => outcome = Err(e),
+        Some(Ok((db, snapshot))) => {
+            let driver =
+                interleave::run_attack(&candidates, &scenario, &gate, &db, &snapshot, &config);
+            outcome = tokio::select! {
+                report = driver => report,
+                () = &mut signal => stopped(),
+            };
+            // A signal can stop the driver mid-pair: let go of a held copy
+            // first, or its open transaction would block the reset.
+            gate.disarm();
+            // Leave the database as it was at the start, then drop the copy.
+            let cleanup = async {
+                snapshot.restore(&db).await?;
+                snapshot.remove(&db).await
+            };
+            if let Err(e) = cleanup.await {
+                eprintln!("interleave: {e}");
+                if outcome.is_ok() {
+                    outcome = Err(e);
+                }
+            }
+        }
+    }
     // Stop the proxy (it closes every connection) and flush the trace.
     let _ = stop_tx.send(());
     proxy.await??;
@@ -77,16 +129,23 @@ async fn run_attack(args: AttackArgs) -> Result<(), Box<dyn std::error::Error>> 
         written.lines,
         args.trace.display()
     );
-    match results {
-        Some(results) => {
-            let text = interleave::attack_summary(&results?, args.hold_timeout);
-            match std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes()) {
-                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
-                _ => Ok(()),
-            }
-        }
-        None => Ok(()),
+    let report = outcome?;
+    let json = serde_json::to_string_pretty(&report)? + "\n";
+    std::fs::write(&args.report_json, json)
+        .map_err(|e| format!("{}: {e}", args.report_json.display()))?;
+    std::fs::write(&args.report_md, interleave::report_markdown(&report))
+        .map_err(|e| format!("{}: {e}", args.report_md.display()))?;
+    eprintln!(
+        "interleave: wrote {} and {}",
+        args.report_md.display(),
+        args.report_json.display()
+    );
+    let text = interleave::report_summary(&report);
+    match std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e.into()),
+        _ => {}
     }
+    Ok(report.races() > 0)
 }
 
 /// Read the recorded files, write the candidates, print a summary. Exit 0

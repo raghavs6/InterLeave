@@ -23,24 +23,28 @@ mod gate;
 mod http;
 mod locks;
 mod scenario;
+mod snapshot;
 mod startup;
 mod trace;
 mod track;
+mod verdict;
 
 pub use analyze::{
     Candidate, Candidates, analyze, analyze_files, load_candidates, load_trace, summary,
 };
 pub use attack::run as run_attack;
-pub use attack::{AttackConfig, PairResult, summary as attack_summary, wait_for_app};
+pub use attack::{AttackConfig, wait_for_app};
 pub use gate::{BackendPid, Gate, HoldPoint, Outcome, Release};
 pub use http::{HttpConfig, Recorded, serve_http};
 pub use locks::Monitor;
 pub use scenario::{Request as ScenarioRequest, Scenario};
+pub use snapshot::{Db, Rows, Snapshot, State};
 pub use trace::{
     CurrentRequest, Event, TraceReceiver, TraceSender, Written, channel as trace_channel,
     spawn_writer,
 };
 pub use track::Run;
+pub use verdict::{Report, Verdict, markdown as report_markdown, summary as report_summary};
 
 use frame::Direction;
 use startup::FirstMessage;
@@ -63,12 +67,13 @@ pub enum Command {
     /// Read a recorded trace and scenario; list each request that reads a
     /// table and later writes it (a candidate for the attack). No database.
     Analyze(AnalyzeArgs),
-    /// Send two copies of each candidate's request at once, while the gate
-    /// holds the first copy before its write until the second gets there.
+    /// Prove each candidate: run two copies of its request one after the
+    /// other, then together while the gate holds the first copy before its
+    /// write, and compare. Exit 1 if a race bug is proved, 2 on a tool error.
     Attack(AttackArgs),
 }
 
-/// Flags for `interleave attack` (D-117). The SQL side has the proxy's flags,
+/// Flags for `interleave attack` (D-117, D-125). The SQL side has the proxy's flags,
 /// except that the trace goes to `attack-trace.jsonl`, so the recording's
 /// `trace.jsonl` is never replaced.
 #[derive(Debug, Args)]
@@ -113,10 +118,24 @@ pub struct AttackArgs {
     #[arg(long, default_value = "3", value_parser = parse_seconds)]
     pub hold_timeout: Duration,
 
-    /// Connection string for the lock watcher's own connection to Postgres
-    /// [default: host and port of --upstream, user postgres, dbname postgres].
+    /// Connection string for the app's database, as a superuser, straight to
+    /// Postgres (a test database only). InterLeave saves the start data there,
+    /// resets it before each run, reads it after, and watches lock waits.
+    /// Example: "host=127.0.0.1 port=5432 user=postgres dbname=shop".
     #[arg(long)]
-    pub monitor: Option<String>,
+    pub db: String,
+
+    /// Seconds a reset waits for the app's locks before it fails.
+    #[arg(long, default_value = "10", value_parser = parse_seconds)]
+    pub reset_timeout: Duration,
+
+    /// The report for people. Replaced on each run.
+    #[arg(long, default_value = "report.md")]
+    pub report_md: PathBuf,
+
+    /// The report for programs and CI. Replaced on each run.
+    #[arg(long, default_value = "report.json")]
+    pub report_json: PathBuf,
 
     /// Milliseconds between two lock checks while a copy is held.
     #[arg(long, default_value = "10")]
@@ -448,7 +467,10 @@ mod tests {
 
     #[test]
     fn attack_uses_safe_defaults() {
-        let cli = parse(&["interleave", "attack"]).expect("no flags is valid");
+        // --db has no default: only the user knows which database is a test one.
+        assert!(parse(&["interleave", "attack"]).is_err());
+        let cli =
+            parse(&["interleave", "attack", "--db", "dbname=t"]).expect("only --db is needed");
         let Command::Attack(args) = cli.command else {
             panic!("expected the attack command");
         };
@@ -460,7 +482,20 @@ mod tests {
             (args.only, args.spread_ms, args.lock_poll_ms),
             (None, 0, 10)
         );
-        assert!(parse(&["interleave", "attack", "--hold-timeout", "0"]).is_err());
+        assert_eq!(args.report_md, PathBuf::from("report.md"));
+        assert_eq!(args.report_json, PathBuf::from("report.json"));
+        assert_eq!(args.reset_timeout, Duration::from_secs(10));
+        assert!(
+            parse(&[
+                "interleave",
+                "attack",
+                "--db",
+                "dbname=t",
+                "--hold-timeout",
+                "0"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

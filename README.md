@@ -25,6 +25,7 @@ If your code is safe (for example it uses `SELECT ... FOR UPDATE`), request B wa
 1. **record**: InterLeave sits in front of your app and your database. It lets your requests through one at a time and tags each SQL statement with the request that sent it.
 2. **analyze**: It finds each request that reads a table and later writes the same table. These are the suspects.
 3. **attack**: It sends two copies of each suspect at once. The gate holds copy A just before its write until copy B has read. The gate always lets go: when B reaches the same write, when B waits on A's lock, or after a timeout. So a test never hangs.
+4. **verdict**: For each suspect, it resets the data, runs the two copies one after the other, then together through the gate, and compares. It says "race bug" only with proof: an invariant broke, or the data differs from one after the other. The report names the endpoint, the read, the write and a likely fix, and the exit code is 1.
 
 ## Research
 
