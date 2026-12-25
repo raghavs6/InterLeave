@@ -360,7 +360,19 @@ pub fn judge(
             answers(&serial[0].answers)
         ));
     }
-    let (verdict, why) = if proof.found() {
+    let (verdict, why) = if proof.found() && !(serial_ok && outcome.held) {
+        // A difference is proof only against a good baseline, after a run
+        // the gate actually shaped (found on Medusa, 2026-12-25).
+        let reason = if serial_ok {
+            "the gate never held a copy"
+        } else {
+            "one after the other, the app did not answer below 500"
+        };
+        (
+            Verdict::Inconclusive,
+            format!("the data differs, but {reason}, so this is not proof"),
+        )
+    } else if proof.found() {
         let why = if proof.invariants_failed.is_empty() {
             "the gated run left data that no serial order leaves".to_string()
         } else {
@@ -1045,6 +1057,34 @@ mod tests {
         );
         assert_eq!(j.verdict, Verdict::Race);
         assert_eq!(j.why, "the gated run left data that no serial order leaves");
+    }
+
+    /// Found on Medusa with `interleave run` (2026-12-25): one serial run
+    /// got no answers (the app hung), the gate never held, and a table still
+    /// differed. That is not proof: the baseline was broken and the bad
+    /// order was never forced.
+    #[test]
+    fn a_difference_without_a_good_baseline_or_a_hold_is_not_proof() {
+        let one = state(&[("1", "SAVE10", "x")]);
+        let two = state(&[("1", "SAVE10", "x"), ("2", "SAVE10", "x")]);
+        let mut hung = run([200, 409], one.clone(), &[true]);
+        hung.answers = [
+            Answer::Error("no answer within 30s".into()),
+            Answer::Error("no answer within 30s".into()),
+        ];
+        let j = judge_it(
+            [hung, run([200, 409], one.clone(), &[true])],
+            run([200, 200], two.clone(), &[true]),
+            released(Release::SecondCopy),
+        );
+        assert_eq!(j.verdict, Verdict::Inconclusive, "{}", j.why);
+        let serial = [
+            run([200, 409], one.clone(), &[true]),
+            run([200, 409], one, &[true]),
+        ];
+        let j = judge_it(serial, run([200, 200], two, &[true]), Outcome::default());
+        assert_eq!(j.verdict, Verdict::Inconclusive, "{}", j.why);
+        assert!(j.why.contains("not proof"), "{}", j.why);
     }
 
     #[test]
