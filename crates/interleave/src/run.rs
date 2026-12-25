@@ -403,13 +403,12 @@ pub async fn run(
         if recorded.written.lines == recorded.written.untagged {
             // A pass here would be false: the requests ran, but no SQL of
             // theirs came through the proxy.
-            return Err(String::from(
+            return Err(
                 "the app sent no SQL through InterLeave while it served the requests. \
                  Does it read DATABASE_URL? If it reads another variable, map it in \
                  app.command, for example: command: DB_URL=$INTERLEAVE_DATABASE_URL npm start"
-                    .to_string(),
-            )
-            .into());
+                    .into(),
+            );
         }
         eprintln!("interleave: [2/3] analyze");
         let found = analyze::analyze_files(&files.trace, &files.scenario, &files.candidates)?;
