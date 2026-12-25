@@ -127,6 +127,7 @@ mod tests {
             "172.18.0.2",
             "192.168.1.5",
             "::1",
+            "::ffff:127.0.0.1",
             "fd00::5",
         ] {
             assert!(is_local(ok.parse().unwrap()), "{ok}");
