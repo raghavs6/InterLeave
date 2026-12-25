@@ -668,7 +668,7 @@ pub fn headline(report: &Report) -> String {
         let names: Vec<String> = report
             .findings
             .iter()
-            .map(|f| format!("{} {}", f.method, f.path))
+            .map(|f| requests_line(&f.method, &f.path, finding_pair(f)))
             .collect();
         return format!(
             "RESULT: InterLeave found {} race bug{}. When two of these requests run at the same \
@@ -839,7 +839,12 @@ pub fn markdown(report: &Report) -> String {
         }
         out += &format!("- Time: {} ms\n", c.ms);
         if c.proof.found() {
-            out += "\n**Proof**\n\n";
+            // A difference counts as proof only in a race verdict (D-141).
+            out += if c.verdict == Verdict::Race {
+                "\n**Proof**\n\n"
+            } else {
+                "\n**Differences seen (not proof)**\n\n"
+            };
             for sql in &c.proof.invariants_failed {
                 out += &format!("- Invariant broken: `{sql}`\n");
             }
@@ -1124,6 +1129,10 @@ mod tests {
         let j = judge_it(serial, run([200, 200], two, &[true]), Outcome::default());
         assert_eq!(j.verdict, Verdict::Inconclusive, "{}", j.why);
         assert!(j.why.contains("not proof"), "{}", j.why);
+        // The report shows the difference, but not as proof.
+        let md = markdown(&Report::new(vec![j]));
+        assert!(md.contains("**Differences seen (not proof)**"), "{md}");
+        assert!(!md.contains("**Proof**"), "{md}");
     }
 
     #[test]

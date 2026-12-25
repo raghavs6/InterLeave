@@ -1134,6 +1134,17 @@ async fn run_finds_every_planted_bug_from_the_example_settings() {
         Some(4),
         "{output}"
     );
+    // The plain result names both requests of a paired race (D-146).
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let result = stdout
+        .lines()
+        .find(|l| l.starts_with("RESULT:"))
+        .unwrap_or_default();
+    assert!(result.contains("found 4 race bugs"), "{output}");
+    assert!(
+        result.contains("/oncall/leave?doctor=1, paired with request"),
+        "{result}"
+    );
     // The recording stays out of git (D-145).
     assert_eq!(
         std::fs::read_to_string(dir.join(".gitignore"))

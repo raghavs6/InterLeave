@@ -71,8 +71,8 @@ A complete example is in [examples/vulnshop](examples/vulnshop): `interleave run
 
 InterLeave changes your data on purpose, many times. These guards keep that away from data you care about:
 
-- **Test databases only.** Before it changes anything, InterLeave checks that the database is on this computer or a private network (Docker counts), is under 1 GB, and has no table over 100,000 rows. If not, it stops and says why. For a throwaway test copy that fails a check, add `confirm_test_database: true`. Never point it at production.
-- **Your data comes back.** It saves the data before the first change and puts it back at the end, also after Ctrl-C. If the run is killed hard (`kill -9`, a power cut), the next run finds the saved copy and puts the data back first.
+- **Test databases only.** Before it changes anything, InterLeave checks that the database is on this computer or a private network (Docker counts), is under 1 GB, and has no table over about 100,000 rows (Postgres's own row estimate, so a table that was never analyzed can slip through). If not, it stops and says why. For a throwaway test copy that fails a check, add `confirm_test_database: true`. Never point it at production.
+- **Your data comes back.** It saves the data once your app has started (so what the app itself writes at startup, such as migrations, stays) and puts it back at the end, also after Ctrl-C. If the run is killed hard (`kill -9`, a power cut), the next run finds the saved copy and puts the data back first.
 - **Use test keys.** Recorded requests are replayed many times. If your app sends email, SMS or payments, start it with test or sandbox keys, never live ones.
 - **Secrets stay out of git.** The out folder holds request bodies and login tokens, so InterLeave puts a `.gitignore` in it. Use `${NAME}` in `database:` for the password.
 

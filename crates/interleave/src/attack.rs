@@ -97,11 +97,15 @@ pub async fn run(
             Err(why) => facts.skipped(&why),
             Ok(_) if !candidate.gateable => facts
                 .skipped("read and write are in one message; the gate cannot hold between them"),
-            Ok((a, b)) => {
+            Ok((a, b)) => 'one: {
                 let first = a.id.min(b.id);
-                let data = before
+                let data = match before
                     .data(first, &client, scenario, db, snapshot, config)
-                    .await?;
+                    .await?
+                {
+                    Ok(data) => data,
+                    Err(why) => break 'one facts.skipped(&why),
+                };
                 let ctx = Context {
                     client: &client,
                     scenario,
@@ -119,9 +123,19 @@ pub async fn run(
                             ..facts
                         };
                         let first = a.id.min(s.id);
-                        let data = before
+                        let data = match before
                             .data(first, &client, scenario, db, snapshot, config)
-                            .await?;
+                            .await?
+                        {
+                            Ok(data) => data,
+                            Err(why) => {
+                                let mut copies = copies;
+                                copies
+                                    .notes
+                                    .push(format!("did not try request {}: {why}", s.id));
+                                break 'one copies;
+                            }
+                        };
                         let ctx = Context {
                             client: &client,
                             scenario,
@@ -149,6 +163,11 @@ pub async fn run(
 /// login, an article before a comment on it). Rebuilt by replaying those
 /// requests in order, one at a time, then saved, so the runs of every
 /// candidate of the same request reuse it.
+///
+/// A replayed request must get the same kind of answer as when it was
+/// recorded (success, refusal, or server error). If one does not, the data
+/// is not what the candidate saw, so the candidate is not attacked: the
+/// inner `Err` says why. The outer `Err` is a database failure.
 #[derive(Default)]
 struct Before {
     /// The id of the first request of the pair, and the data before it.
@@ -164,34 +183,39 @@ impl Before {
         db: &Db,
         start: &'a Snapshot,
         config: &AttackConfig,
-    ) -> Result<&'a Snapshot, String> {
+    ) -> Result<Result<&'a Snapshot, String>, String> {
         let earlier: Vec<&scenario::Request> =
             scenario.requests.iter().filter(|r| r.id < first).collect();
         if earlier.is_empty() {
-            return Ok(start);
+            return Ok(Ok(start));
         }
         if self.saved.as_ref().is_none_or(|(id, _)| *id != first) {
             start.restore(db).await?;
-            let mut failed = Vec::new();
+            let mut changed = Vec::new();
             for r in &earlier {
                 match send(client, r, config, Duration::ZERO).await {
-                    Ok(status) if status < 500 => {}
-                    Ok(status) => failed.push(format!("{} {} ({status})", r.method, r.path)),
-                    Err(e) => failed.push(format!("{} {} ({e})", r.method, r.path)),
+                    Ok(status) if status / 100 == r.status / 100 => {}
+                    Ok(status) => changed.push(format!(
+                        "request {} {} {} answered {status}, recorded {}",
+                        r.id, r.method, r.path, r.status
+                    )),
+                    Err(e) => {
+                        changed.push(format!("request {} {} {} ({e})", r.id, r.method, r.path))
+                    }
                 }
             }
-            if !failed.is_empty() {
-                eprintln!(
-                    "interleave: replaying the requests before request {first}, these failed: {}",
-                    failed.join(", ")
-                );
+            if !changed.is_empty() {
+                return Ok(Err(format!(
+                    "the earlier requests could not rebuild the data it saw: {}",
+                    changed.join("; ")
+                )));
             }
             let prefix = Snapshot::take_prefix(db, config.reset_timeout).await?;
             self.saved = Some((first, prefix));
         }
         match &self.saved {
-            Some((_, prefix)) => Ok(prefix),
-            None => Ok(start),
+            Some((_, prefix)) => Ok(Ok(prefix)),
+            None => Ok(Ok(start)),
         }
     }
 }
@@ -251,7 +275,7 @@ fn sibling<'a>(scenario: &'a Scenario, a: &scenario::Request) -> Option<&'a scen
     scenario.requests.iter().find(|r| {
         r.id != a.id
             && r.method == a.method
-            && (r.path != a.path || r.body != a.body)
+            && (r.path != a.path || r.body != a.body || r.body_hex != a.body_hex)
             && route(&r.path) == a_route
     })
 }

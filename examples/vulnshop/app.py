@@ -66,8 +66,11 @@ def health():
 def create_coupon(code: str):
     """Make a new unused coupon. A request recorded before /redeem can create the
     coupon it redeems, so the attack must replay it first (D-142)."""
-    with pool.connection() as conn:
-        conn.execute("INSERT INTO coupons (code) VALUES (%s)", (code,))
+    try:
+        with pool.connection() as conn:
+            conn.execute("INSERT INTO coupons (code) VALUES (%s)", (code,))
+    except errors.UniqueViolation:
+        refuse("coupon already exists")
     return {"ok": True}
 
 

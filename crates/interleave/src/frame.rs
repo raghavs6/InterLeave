@@ -72,125 +72,134 @@ where
     // The next app message starts a batch: nothing was sent yet, or the last
     // message was a Query or a Sync. The gate holds only here (D-116).
     let mut batch_start = true;
-    loop {
-        // Nothing more to read right now: send what is buffered before we
-        // wait, or both sides could wait on each other forever.
-        if !input_ready(reader).await {
-            writer.flush().await?;
-        }
-        // A stream that ends before a new message starts is a clean close.
-        // A reset there is one too: the peer left between messages, and only
-        // the timing of unread bytes decides if its kernel sends FIN or reset (D-057).
-        match reader.read(&mut header[..1]).await {
-            Ok(0) => {
-                writer.shutdown().await?;
-                return Ok(());
-            }
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
-                // What came before the reset still goes out, as it did
-                // before the output buffer.
+    let result = async {
+        loop {
+            // Nothing more to read right now: send what is buffered before we
+            // wait, or both sides could wait on each other forever.
+            if !input_ready(reader).await {
                 writer.flush().await?;
-                return Ok(());
             }
-            Ok(_) => {}
-            Err(e) => return Err(e),
-        }
-        reader.read_exact(&mut header[1..]).await?;
-        let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
-        if length < 4 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "message type {:?} has length {length}, below 4",
-                    header[0] as char
-                ),
-            ));
-        }
-        let body = u64::from(length - 4);
-        if let Direction::FromServer { pid } = &direction
-            && header[0] == decode::BACKEND_KEY_DATA
-            && body <= MAX_KEY_DATA_BODY
-        {
-            // Capped just above, so this allocation is small.
-            let mut buf = vec![0u8; body as usize];
-            reader.read_exact(&mut buf).await?;
-            if let Some(found) = decode::backend_pid(&buf) {
-                pid.store(found, std::sync::atomic::Ordering::SeqCst);
-            }
-            writer.write_all(&header).await?;
-            writer.write_all(&buf).await?;
-            continue;
-        }
-        if let Direction::FromApp {
-            conn,
-            trace,
-            current,
-            gate,
-            pid,
-        } = &direction
-            && decode::is_tracked(header[0])
-        {
-            let starts_batch = std::mem::replace(&mut batch_start, header[0] == decode::QUERY);
-            if body <= decode::MAX_DECODE_BODY {
-                // Capped at 16 MiB just above, so this allocation is bounded.
-                let mut buf = vec![0u8; body as usize];
-                reader.read_exact(&mut buf).await?;
-                let message = decode::decode(header[0], &buf);
-                // Hold here, before anything of this batch is forwarded, if this
-                // connection is the first copy to reach the hold point (D-111).
-                if let (Some(gate), true, Ok(message)) = (gate, starts_batch, &message)
-                    && let Some(sql) = tracker.sql_ahead(message)
-                    && let Arrival::Wait(waiter) = gate.arrive(*conn, sql)
-                {
-                    // Earlier messages of this connection must not wait with it.
-                    writer.flush().await?;
-                    let lock_wait =
-                        locks::someone_waits_on(gate.monitor.clone(), gate::pid_of(pid));
-                    gate.wait(waiter, lock_wait).await;
+            // A stream that ends before a new message starts is a clean close.
+            // A reset there is one too: the peer left between messages, and only
+            // the timing of unread bytes decides if its kernel sends FIN or reset (D-057).
+            match reader.read(&mut header[..1]).await {
+                Ok(0) => {
+                    writer.shutdown().await?;
+                    return Ok(());
                 }
-                // Reserve the trace line's place before forwarding, so no `.await`
-                // sits between "forwarded" and "line queued". An abort at shutdown
-                // can then never forward a statement without its line (D-061).
-                // Waits when the channel is full, so no run is lost (D-047). If the
-                // writer has stopped, close this connection: a silent gap in the
-                // trace is worse.
-                let permit = trace
-                    .reserve()
-                    .await
-                    .map_err(|_| io::Error::other("the trace writer has stopped"))?;
-                let run = track(&mut tracker, *conn, header[0], message);
-                // Read the tag before forwarding: the request that holds the
-                // turn now is the one that sent this statement (D-076).
-                let request = trace::request_now(current);
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                    // What came before the reset still goes out, as it did
+                    // before the output buffer.
+                    writer.flush().await?;
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+            read_exact(reader, &mut writer, &mut header[1..]).await?;
+            let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+            if length < 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "message type {:?} has length {length}, below 4",
+                        header[0] as char
+                    ),
+                ));
+            }
+            let body = u64::from(length - 4);
+            if let Direction::FromServer { pid } = &direction
+                && header[0] == decode::BACKEND_KEY_DATA
+                && body <= MAX_KEY_DATA_BODY
+            {
+                // Capped just above, so this allocation is small.
+                let mut buf = vec![0u8; body as usize];
+                read_exact(reader, &mut writer, &mut buf).await?;
+                if let Some(found) = decode::backend_pid(&buf) {
+                    pid.store(found, std::sync::atomic::Ordering::SeqCst);
+                }
                 writer.write_all(&header).await?;
                 writer.write_all(&buf).await?;
-                if let Some(run) = run {
-                    if let Some(gate) = gate {
-                        gate.ran(*conn, run.sql());
-                    }
-                    permit.send(Event {
-                        ts_us: trace::now_us(),
-                        conn: *conn,
-                        request,
-                        run,
-                    });
-                }
                 continue;
             }
-            eprintln!(
-                "interleave: conn {conn}: {:?} of {body} bytes is too big to decode",
-                header[0] as char
-            );
-            tracker.forget(header[0]);
+            if let Direction::FromApp {
+                conn,
+                trace,
+                current,
+                gate,
+                pid,
+            } = &direction
+                && decode::is_tracked(header[0])
+            {
+                let starts_batch = std::mem::replace(&mut batch_start, header[0] == decode::QUERY);
+                if body <= decode::MAX_DECODE_BODY {
+                    // Capped at 16 MiB just above, so this allocation is bounded.
+                    let mut buf = vec![0u8; body as usize];
+                    read_exact(reader, &mut writer, &mut buf).await?;
+                    let message = decode::decode(header[0], &buf);
+                    // Hold here, before anything of this batch is forwarded, if this
+                    // connection is the first copy to reach the hold point (D-111).
+                    if let (Some(gate), true, Ok(message)) = (gate, starts_batch, &message)
+                        && let Some(sql) = tracker.sql_ahead(message)
+                        && let Arrival::Wait(waiter) = gate.arrive(*conn, sql)
+                    {
+                        // Earlier messages of this connection must not wait with it.
+                        writer.flush().await?;
+                        let lock_wait =
+                            locks::someone_waits_on(gate.monitor.clone(), gate::pid_of(pid));
+                        gate.wait(waiter, lock_wait).await;
+                    }
+                    // Reserve the trace line's place before forwarding, so no `.await`
+                    // sits between "forwarded" and "line queued". An abort at shutdown
+                    // can then never forward a statement without its line (D-061).
+                    // Waits when the channel is full, so no run is lost (D-047). If the
+                    // writer has stopped, close this connection: a silent gap in the
+                    // trace is worse.
+                    let permit = trace
+                        .reserve()
+                        .await
+                        .map_err(|_| io::Error::other("the trace writer has stopped"))?;
+                    let run = track(&mut tracker, *conn, header[0], message);
+                    // Read the tag before forwarding: the request that holds the
+                    // turn now is the one that sent this statement (D-076).
+                    let request = trace::request_now(current);
+                    writer.write_all(&header).await?;
+                    writer.write_all(&buf).await?;
+                    if let Some(run) = run {
+                        if let Some(gate) = gate {
+                            gate.ran(*conn, run.sql());
+                        }
+                        permit.send(Event {
+                            ts_us: trace::now_us(),
+                            conn: *conn,
+                            request,
+                            run,
+                        });
+                    }
+                    continue;
+                }
+                eprintln!(
+                    "interleave: conn {conn}: {:?} of {body} bytes is too big to decode",
+                    header[0] as char
+                );
+                tracker.forget(header[0]);
+            }
+            if let Direction::FromApp { .. } = &direction
+                && !decode::is_tracked(header[0])
+            {
+                batch_start = header[0] == decode::SYNC;
+            }
+            writer.write_all(&header).await?;
+            copy_body(reader, &mut writer, body).await?;
         }
-        if let Direction::FromApp { .. } = &direction
-            && !decode::is_tracked(header[0])
-        {
-            batch_start = header[0] == decode::SYNC;
-        }
-        writer.write_all(&header).await?;
-        copy_body(reader, &mut writer, body).await?;
     }
+    .await;
+    // Whole messages read before the error still go out, as they did
+    // before the output buffer. The first error is the one returned.
+    if result.is_err() {
+        let _ = writer.flush().await;
+    }
+    result
 }
 
 /// Copy `body` bytes from the reader's buffer into `writer`, with no
@@ -203,6 +212,9 @@ where
 {
     let mut left = body;
     while left > 0 {
+        if !input_ready(reader).await {
+            writer.flush().await?;
+        }
         let chunk = reader.fill_buf().await?;
         if chunk.is_empty() {
             return Err(io::Error::new(
@@ -218,6 +230,28 @@ where
         writer.write_all(&chunk[..n]).await?;
         reader.consume(n);
         left -= n as u64;
+    }
+    Ok(())
+}
+
+/// `read_exact`, but the output is flushed before any wait for input, so a
+/// whole message never sits in the buffer while the rest of the next one is
+/// on its way (D-134).
+async fn read_exact<R, W>(reader: &mut R, writer: &mut W, buf: &mut [u8]) -> io::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut done = 0;
+    while done < buf.len() {
+        if !input_ready(reader).await {
+            writer.flush().await?;
+        }
+        let n = reader.read(&mut buf[done..]).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        done += n;
     }
     Ok(())
 }
@@ -736,5 +770,57 @@ mod gate_tests {
         assert_eq!(got, query);
         drop(app);
         task.await.expect("join").expect("clean end");
+    }
+
+    #[tokio::test]
+    async fn a_message_is_sent_while_the_next_one_is_half_read() {
+        // A whole message and the first byte of the next: the proxy must send
+        // the whole one before it waits for the rest of the next.
+        let (mut app, proxy_in) = tokio::io::duplex(1024);
+        let (proxy_out, mut postgres) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move {
+            let mut reader = BufReader::new(proxy_in);
+            let mut writer = proxy_out;
+            let direction = Direction::FromServer {
+                pid: BackendPid::default(),
+            };
+            forward_frames(&mut reader, &mut writer, direction).await
+        });
+        let first = frame(b'Z', b"I");
+        let second = frame(b'Z', b"T");
+        let mut bytes = first.clone();
+        bytes.extend_from_slice(&second[..2]);
+        app.write_all(&bytes).await.expect("send");
+        let mut got = vec![0u8; first.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            postgres.read_exact(&mut got),
+        )
+        .await
+        .expect("the whole message must arrive while the next is half read")
+        .expect("read");
+        assert_eq!(got, first);
+        app.write_all(&second[2..]).await.expect("send the rest");
+        drop(app);
+        task.await.expect("join").expect("clean end");
+    }
+
+    #[tokio::test]
+    async fn whole_messages_go_out_before_a_broken_one_fails() {
+        // A whole message, then a stream that ends inside the next header:
+        // the whole one is still sent, then the error is returned.
+        let first = frame(b'Z', b"I");
+        let mut input = first.clone();
+        input.extend_from_slice(&[b'N', 0, 0]);
+        let mut reader = BufReader::new(&input[..]);
+        let mut out = Vec::new();
+        let direction = Direction::FromServer {
+            pid: BackendPid::default(),
+        };
+        let err = forward_frames(&mut reader, &mut out, direction)
+            .await
+            .expect_err("the stream ends inside a header");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(out, first);
     }
 }
