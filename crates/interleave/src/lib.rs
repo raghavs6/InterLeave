@@ -83,7 +83,7 @@ pub enum Command {
 /// Flags for `interleave init`.
 #[derive(Debug, Args)]
 pub struct InitArgs {
-    /// The file to write. An existing file is never replaced.
+    /// The file to write. An existing file is never replaced: it is checked.
     #[arg(long, default_value = "interleave.yaml")]
     pub config: PathBuf,
 }

@@ -660,6 +660,41 @@ fn totals(report: &Report) -> String {
     )
 }
 
+/// The result in one plain sentence, for a person who reads nothing else.
+pub fn headline(report: &Report) -> String {
+    let total = report.candidates.len();
+    let unsure = report.count(Verdict::Inconclusive);
+    if report.races() > 0 {
+        let names: Vec<String> = report
+            .findings
+            .iter()
+            .map(|f| format!("{} {}", f.method, f.path))
+            .collect();
+        return format!(
+            "RESULT: InterLeave found {} race bug{}. When two of these requests run at the same \
+             time, the app saves a wrong result: {}. Each bug comes with a likely fix.\n",
+            report.races(),
+            if report.races() == 1 { "" } else { "s" },
+            names.join("; ")
+        );
+    }
+    if total == 0 {
+        return "RESULT: no race bugs found, but nothing was tested: no recorded request reads a \
+                row and then writes it. Record more requests to test more of the app.\n"
+            .to_string();
+    }
+    if unsure == 0 {
+        return format!(
+            "RESULT: no race bugs found. All {total} risky spots gave the right result when \
+             two requests ran at the same time.\n"
+        );
+    }
+    format!(
+        "RESULT: no race bug proved, but {unsure} of {total} risky spots could not be checked; \
+         each one has a note that says why.\n"
+    )
+}
+
 /// "POST /a" or "POST /a with request 6 (POST /b)".
 fn requests_line(method: &str, path: &str, pair: Option<(u64, &str)>) -> String {
     match pair {
@@ -742,12 +777,16 @@ pub fn summary(report: &Report) -> String {
     if report.races() < report.count(Verdict::Race) {
         out += &findings_summary(report);
     }
-    out + &totals(report)
+    out + &totals(report) + &headline(report)
 }
 
 /// `report.md`: everything in `report.json`, for people.
 pub fn markdown(report: &Report) -> String {
-    let mut out = format!("# InterLeave report\n\n{}\n", totals(report));
+    let mut out = format!(
+        "# InterLeave report\n\n**{}**\n{}\n",
+        headline(report).trim_end(),
+        totals(report)
+    );
     if !report.findings.is_empty() {
         out += "## Race bugs\n\n";
         for (i, f) in report.findings.iter().enumerate() {
@@ -1142,7 +1181,10 @@ mod tests {
              \x20  fix: Lock the row you read with SELECT ... FOR UPDATE, or check and write in \
              one statement (UPDATE ... WHERE <the check>).\n\
              2. inconclusive: POST /redeem?code=SAVE10  (table coupons): not attacked: why\n\
-             1 race bugs, 0 safe, 1 inconclusive\n"
+             1 race bugs, 0 safe, 1 inconclusive\n\
+             RESULT: InterLeave found 1 race bug. When two of these requests run at the same \
+             time, the app saves a wrong result: POST /redeem?code=SAVE10. Each bug comes with \
+             a likely fix.\n"
         );
         let md = markdown(&report);
         assert!(
@@ -1266,7 +1308,7 @@ mod tests {
         assert_eq!(report.findings[1].candidates, [4]);
         let text = summary(&report);
         assert!(
-            text.ends_with("2 race bugs (from 4 candidates), 0 safe, 0 inconclusive\n"),
+            text.contains("2 race bugs (from 4 candidates), 0 safe, 0 inconclusive\n"),
             "{text}"
         );
         assert!(
@@ -1276,6 +1318,17 @@ mod tests {
             "{text}"
         );
         assert!(markdown(&report).contains("### Bug 1: POST /redeem?code=SAVE10"));
+    }
+
+    #[test]
+    fn the_headline_says_the_result_in_plain_words() {
+        assert!(headline(&Report::new(vec![])).contains("nothing was tested"));
+        let skipped = FACTS.skipped("why");
+        let report = Report::new(vec![skipped]);
+        assert!(headline(&report).contains("1 of 1 risky spots could not be checked"));
+        assert!(
+            markdown(&report).starts_with("# InterLeave report\n\n**RESULT: no race bug proved")
+        );
     }
 
     /// Found by the attack on the diff: `pair_with` written on both requests

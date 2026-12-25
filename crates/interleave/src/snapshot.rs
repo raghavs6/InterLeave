@@ -62,6 +62,27 @@ WHERE schemaname NOT IN ('information_schema', 'interleave_snapshot', 'interleav
   AND schemaname NOT LIKE 'pg\\_%'
 ORDER BY schemaname, sequencename";
 
+/// `dsn` with its password replaced by `***`, for error messages that may
+/// end up in a CI log. Handles `scheme://user:pw@host` and `password=pw`.
+fn hide_password(dsn: &str) -> String {
+    if let Some((scheme, rest)) = dsn.split_once("://") {
+        let end = rest.find(['/', '?']).unwrap_or(rest.len());
+        if let Some((login, host)) = rest[..end].rsplit_once('@')
+            && let Some((user, _)) = login.split_once(':')
+        {
+            return format!("{scheme}://{user}:***@{host}{}", &rest[end..]);
+        }
+        return dsn.to_string();
+    }
+    dsn.split_whitespace()
+        .map(|kv| match kv.split_once('=') {
+            Some(("password", _)) => "password=***".to_string(),
+            _ => kv.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// A side connection to the app's database, as a superuser (D-120). The task
 /// that drives the socket belongs to this value and stops when it is dropped.
 pub struct Db {
@@ -77,15 +98,31 @@ impl Drop for Db {
 
 impl Db {
     pub async fn connect(dsn: &str) -> Result<Db, String> {
-        let (client, connection) = tokio_postgres::connect(dsn, NoTls)
-            .await
-            .map_err(|e| format!("cannot connect to --db ({dsn}): {e}"))?;
+        let (client, connection) = tokio_postgres::connect(dsn, NoTls).await.map_err(|e| {
+            format!(
+                "cannot connect to the database ({}): {e}",
+                hide_password(dsn)
+            )
+        })?;
         let driver = tokio::spawn(async move {
             // It ends on its own when the client is gone or the socket fails;
             // a failed socket shows up as an error on the next query.
             let _ = connection.await;
         });
         Ok(Db { client, driver })
+    }
+
+    /// Whether the login is a superuser, which the reset needs (D-120).
+    pub async fn is_superuser(&self) -> Result<bool, String> {
+        let row = self
+            .client
+            .query_one(
+                "SELECT rolsuper FROM pg_roles WHERE rolname = current_user",
+                &[],
+            )
+            .await
+            .map_err(|e| format!("cannot read the login's role: {}", db_error(&e)))?;
+        Ok(row.get(0))
     }
 
     /// How big the database is: its size in bytes, and the largest user
@@ -417,5 +454,26 @@ fn db_error(e: &tokio_postgres::Error) -> String {
     match e.as_db_error() {
         Some(db) => format!("{} ({})", db.message(), db.code().code()),
         None => e.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hide_password;
+
+    #[test]
+    fn a_password_never_shows_in_an_error() {
+        assert_eq!(
+            hide_password("postgresql://shop:p@ss@127.0.0.1:5432/db?x=1"),
+            "postgresql://shop:***@127.0.0.1:5432/db?x=1"
+        );
+        assert_eq!(
+            hide_password("postgresql://shop@127.0.0.1/db"),
+            "postgresql://shop@127.0.0.1/db"
+        );
+        assert_eq!(
+            hide_password("host=h user=u password=secret dbname=d"),
+            "host=h user=u password=*** dbname=d"
+        );
     }
 }

@@ -11,7 +11,9 @@ async fn main() -> ExitCode {
         Command::Record(args) => run_record(args).await,
         Command::Analyze(args) => run_analyze(args),
         // Its own exit codes: 1 is a proved race bug, so a tool error is 2 (D-123).
-        Command::Init(args) => interleave::run::init(&args.config).map_err(Into::into),
+        Command::Init(args) => interleave::run::init(&args.config)
+            .await
+            .map_err(Into::into),
         // Its own exit codes, like attack's.
         Command::Run(args) => return verdict_exit(run_all(args).await),
         Command::Attack(args) => return verdict_exit(run_attack(args).await),
@@ -19,8 +21,7 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            // The same words Rust prints when `main` returns an error.
-            eprintln!("Error: {e:?}");
+            eprintln!("interleave: {e}");
             ExitCode::FAILURE
         }
     }

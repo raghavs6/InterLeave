@@ -613,11 +613,130 @@ async fn record_step(
     result
 }
 
+/// `interleave init` on a file that exists: check each setting and say in
+/// plain words what to fix, without changing anything (D-146).
+async fn check(path: &Path) -> Result<(), String> {
+    eprintln!(
+        "interleave: {} exists; checking it (nothing is changed)",
+        path.display()
+    );
+    let mut problems = 0;
+    let mut say = |ok: bool, text: String| {
+        eprintln!("  {} {text}", if ok { "ok " } else { "FIX" });
+        if !ok {
+            problems += 1;
+        }
+    };
+    let config = match Config::load(path) {
+        Ok(config) => config,
+        Err(e) => {
+            say(false, e);
+            return Err("fix the settings file, then run `interleave init` again".into());
+        }
+    };
+    say(true, "the settings file reads".into());
+    match parse_database(&config.database, config.proxy) {
+        Err(e) => say(false, e),
+        Ok(database) => {
+            let connect =
+                tokio::time::timeout(Duration::from_secs(10), Db::connect(&database.direct));
+            match connect.await {
+                Err(_) => say(
+                    false,
+                    format!(
+                        "no answer from the database at {} in 10 s; is Postgres running?",
+                        database.upstream
+                    ),
+                ),
+                Ok(Err(e)) => say(
+                    false,
+                    format!(
+                        "{e}. Is Postgres running, and are the host, port, user, password and database name right?"
+                    ),
+                ),
+                Ok(Ok(db)) => {
+                    say(
+                        true,
+                        format!("logged in to the database at {}", database.upstream),
+                    );
+                    match db.is_superuser().await {
+                        Ok(true) => say(true, "the login is a superuser".into()),
+                        Ok(false) => say(false, "the login is not a superuser; InterLeave needs one to reset the data (use the postgres login of your test database)".into()),
+                        Err(e) => say(false, e),
+                    }
+                    match crate::safety::check(&db, database.upstream, config.confirm_test_database)
+                        .await
+                    {
+                        Ok(()) => say(true, "it looks like a test database".into()),
+                        Err(e) => say(false, e),
+                    }
+                }
+            }
+        }
+    }
+    let program = config
+        .app
+        .command
+        .split_whitespace()
+        .find(|word| !word.contains('='))
+        .unwrap_or("");
+    let found = Command::new("sh")
+        .arg("-c")
+        .arg("command -v \"$1\"")
+        .arg("sh")
+        .arg(program)
+        .stdout(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success());
+    if found {
+        say(true, format!("the app command {program:?} is found"));
+    } else {
+        say(
+            false,
+            format!(
+                "the app command {program:?} is not found; run `interleave` in your app's folder, or fix app.command"
+            ),
+        );
+    }
+    for (what, addr) in [
+        ("app.address", config.app.address),
+        ("proxy", config.proxy),
+        ("recorder", config.recorder),
+    ] {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            say(
+                false,
+                format!(
+                    "{what} {addr} is already in use; stop what runs there (InterLeave starts your app itself) or pick another port"
+                ),
+            );
+        } else {
+            say(true, format!("{what} {addr} is free"));
+        }
+    }
+    match &config.record {
+        Some(_) => say(true, "a record command is set".into()),
+        None => {
+            eprintln!("  --  no record command: you send the requests by hand, then press Enter")
+        }
+    }
+    if problems == 0 {
+        eprintln!("interleave: all good; run `interleave run`");
+        Ok(())
+    } else {
+        Err(format!(
+            "{problems} thing(s) to fix, then run `interleave init` again"
+        ))
+    }
+}
+
 /// `interleave init`: write a commented `interleave.yaml` to fill in (D-138).
 /// Guesses from the folder and from `$DATABASE_URL`; never replaces a file.
-pub fn init(path: &Path) -> Result<(), String> {
+/// On a file that exists, it checks the settings instead (D-146).
+pub async fn init(path: &Path) -> Result<(), String> {
     if path.exists() {
-        return Err(format!("{} already exists; not replaced", path.display()));
+        return check(path).await;
     }
     // A set $DATABASE_URL is named, not copied, so its password stays out of
     // the file (D-145).
@@ -681,7 +800,8 @@ invariants: []
     );
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
     eprintln!(
-        "interleave: wrote {}; fill in database, app and record, then run `interleave run`",
+        "interleave: wrote {}; fill in database, app and record, then run `interleave init` \
+         again to check them",
         path.display()
     );
     Ok(())
@@ -798,8 +918,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn init_writes_a_file_that_loads_and_never_replaces_one() {
+    #[tokio::test]
+    async fn init_writes_a_file_that_loads_and_then_checks_it() {
         let dir = std::env::temp_dir().join(format!(
             "interleave-init-{}-{}",
             std::process::id(),
@@ -808,10 +928,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("package.json"), "{}").unwrap();
         let path = dir.join("interleave.yaml");
-        init(&path).expect("init");
+        init(&path).await.expect("init");
+        let written = std::fs::read_to_string(&path).unwrap();
         let config = Config::load(&path).expect("the template loads as it is");
         assert_eq!(config.app.command, "npm start");
-        assert!(init(&path).unwrap_err().contains("already exists"));
+        // The second time it checks the file: the example database is not
+        // there, so there is something to fix, and the file is not changed.
+        let err = init(&path).await.unwrap_err();
+        assert!(err.contains("to fix"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
