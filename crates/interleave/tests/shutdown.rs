@@ -241,7 +241,7 @@ async fn a_signal_during_attack_exits_2() {
     let scenario = base.with_extension("yaml");
     std::fs::write(
         &candidates,
-        r#"{"version":1,"candidates":[],"skipped":{"untagged":0,"no_scenario":[],"unparsed":[]}}"#,
+        r#"{"version":2,"candidates":[],"skipped":{"untagged":0,"no_scenario":[],"unparsed":[]}}"#,
     )
     .expect("write candidates");
     std::fs::write(
