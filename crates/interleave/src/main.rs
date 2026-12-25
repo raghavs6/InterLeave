@@ -49,7 +49,9 @@ async fn run_all(args: RunArgs) -> Result<bool, interleave::session::BoxError> {
 /// `Ok(true)` if a race bug was proved.
 async fn run_attack(args: AttackArgs) -> Result<bool, interleave::session::BoxError> {
     let signal = shutdown_signal()?;
-    let report = interleave::session::attack(args, None, || Ok(()), signal).await?;
+    let ready = interleave::wait_for_app(args.app, args.app_wait);
+    let ready = async { ready.await.map_err(|e| e.to_string()) };
+    let report = interleave::session::attack(args, None, ready, signal).await?;
     print_stdout(&interleave::report_summary(&report))?;
     Ok(report.races() > 0)
 }

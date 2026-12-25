@@ -142,14 +142,16 @@ pub async fn record(
 /// stop. If `stop` finishes first (a signal), the data is still put back
 /// and there is no verdict (an error, so CI never reads it as a pass).
 ///
-/// `interleave run` passes `start`, the start data it saved before it
-/// recorded, and `on_listening`, which starts the app once the proxy
-/// listens. Then the caller owns the saved data: this function resets to it
+/// `app_ready` is first polled once the proxy listens, and finishes when the
+/// app accepts connections (`attack::wait_for_app` for `interleave attack`).
+/// `interleave run` starts the app there and fails at once if it exits.
+/// `interleave run` also passes `start`, the start data it saved before it
+/// recorded. Then the caller owns the saved data: this function resets to it
 /// but neither puts it back at the end nor removes it.
 pub async fn attack(
     args: AttackArgs,
     start: Option<(&Db, &Snapshot)>,
-    on_listening: impl FnOnce() -> Result<(), String>,
+    app_ready: impl Future<Output = Result<(), String>>,
     stop: impl Future<Output = ()>,
 ) -> Result<Report, BoxError> {
     let candidates = crate::analyze::load_candidates(&args.candidates)?;
@@ -187,10 +189,7 @@ pub async fn attack(
     };
     // Snapshot after the app is up: an app may write at start (migrations, seeds).
     let setup = async {
-        on_listening()?;
-        attack::wait_for_app(args.app, args.app_wait)
-            .await
-            .map_err(|e| e.to_string())?;
+        app_ready.await?;
         match start {
             Some(_) => Ok(None),
             None => {

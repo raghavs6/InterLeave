@@ -1158,3 +1158,54 @@ async fn run_finds_every_planted_bug_from_the_example_settings() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// An app that starts for the record step but crashes when it is started
+/// again for the attack: `interleave run` must say so at once, not after
+/// `app.wait_seconds` (here 120 s), and still put the data back.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_reports_an_app_that_crashes_on_its_second_start_at_once() {
+    let db = "vulnshop_test_run_crash";
+    fresh_db(db).await;
+    let dir = std::env::temp_dir().join(format!("interleave-run-crash-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make temp dir");
+    let flag = dir.join("started-once");
+    let pg = upstream();
+    let python = python();
+    let (app_port, proxy_port, recorder_port) = (free_port(), free_port(), free_port());
+    let text = format!(
+        "version: 1
+database: postgresql://postgres@{pg}/{db}
+app:
+  command: \"if [ -e {flag} ]; then echo crash >&2; exit 3; fi; touch {flag}; exec {python} -m uvicorn --app-dir {APP_DIR} app:app --port {app_port}\"
+  address: 127.0.0.1:{app_port}
+  wait_seconds: 120
+record: {python} {APP_DIR}/record_demo.py
+proxy: 127.0.0.1:{proxy_port}
+recorder: 127.0.0.1:{recorder_port}
+out: {out}
+",
+        flag = flag.display(),
+        out = dir.display()
+    );
+    let config = dir.join("interleave.yaml");
+    std::fs::write(&config, &text).expect("write the settings");
+    let run = Command::new(env!("CARGO_BIN_EXE_interleave"))
+        .arg("run")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("run gave up well before app.wait_seconds")
+        .expect("run ran");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("the app exited"), "{stderr}");
+    assert!(stderr.contains("app-attack.log"), "{stderr}");
+    assert!(invariant(db, "SELECT count(*) = 0 FROM redemptions").await);
+    std::fs::remove_dir_all(&dir).ok();
+}

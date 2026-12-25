@@ -458,18 +458,21 @@ pub async fn run(
         // The app must not see the used-up data while it starts (it may cache it).
         snapshot.restore(&db).await?;
         let mut app: Option<Process> = None;
+        // Started once the attack proxy listens; an app that exits while it
+        // starts fails the run at once, as in the record step.
+        let app_ready = async {
+            let started = app.insert(Process::shell(
+                "app",
+                &config.app.command,
+                &app_env,
+                Some(&files.app_attack_log),
+            )?);
+            wait_for_app(started, config.app.address, wait, &files.app_attack_log).await
+        };
         let report = session::attack(
             attack_args,
             Some((&db, &snapshot)),
-            || {
-                app = Some(Process::shell(
-                    "app",
-                    &config.app.command,
-                    &app_env,
-                    Some(&files.app_attack_log),
-                )?);
-                Ok(())
-            },
+            app_ready,
             stop.clone().wait(),
         )
         .await;

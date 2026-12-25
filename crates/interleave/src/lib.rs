@@ -34,6 +34,7 @@ mod verdict;
 // What `main.rs` and the tests use. Everything else stays inside the crate.
 pub use analyze::{Candidates, analyze, analyze_files, summary};
 pub use attack::run as run_attack;
+pub use attack::wait_for_app;
 pub use gate::Gate;
 pub use http::{HttpConfig, Recorded, serve_http};
 pub use scenario::Scenario;
