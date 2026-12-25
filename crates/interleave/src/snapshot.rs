@@ -134,6 +134,11 @@ pub(crate) fn hide_password(dsn: &str) -> String {
     format!("{scheme}://{authority}{tail}")
 }
 
+/// Drops the start copy and any prefix copy.
+fn drop_both() -> String {
+    format!("DROP SCHEMA IF EXISTS {SCHEMA}, {PREFIX_SCHEMA} CASCADE;")
+}
+
 /// The advisory lock key that marks a database as in use by a run
 /// ("ILEAVE" in ASCII).
 const RUN_LOCK: i64 = 0x494c_4541_5645;
@@ -283,9 +288,12 @@ pub struct Snapshot {
     /// The schema that holds the copy.
     schema: &'static str,
     tables: Vec<Table>,
-    /// The whole reset, as one simple Query: Postgres runs it as one
-    /// transaction, so a failed reset changes nothing.
-    restore: String,
+    /// The reset of the rows. With `sequences` after it, sent as one simple
+    /// Query, Postgres runs it as one transaction.
+    rows: String,
+    /// The `setval` calls. They are not transactional, so they come last:
+    /// a reset that fails before them leaves the sequences alone.
+    sequences: String,
 }
 
 /// The data after one run: each table's rows, as Postgres prints them.
@@ -359,13 +367,13 @@ impl Snapshot {
             "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}; \
              REVOKE ALL ON SCHEMA {schema} FROM PUBLIC;"
         );
-        let mut restore = format!(
+        let mut rows = format!(
             "SET LOCAL session_replication_role = replica; SET LOCAL lock_timeout = {};",
             lock_timeout.as_millis().max(1)
         );
         if !tables.is_empty() {
             let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
-            restore += &format!("TRUNCATE {};", names.join(", "));
+            rows += &format!("TRUNCATE {};", names.join(", "));
         }
         for (i, t) in tables.iter().enumerate() {
             let columns = t.insertable();
@@ -379,7 +387,7 @@ impl Snapshot {
             } else {
                 format!("({columns}) ")
             };
-            restore += &format!(
+            rows += &format!(
                 "INSERT INTO {} {list}OVERRIDING SYSTEM VALUE SELECT * FROM {schema}.t{i};",
                 t.name
             );
@@ -389,9 +397,7 @@ impl Snapshot {
             .query(SEQUENCES, &[])
             .await
             .map_err(|e| format!("cannot list the sequences: {}", db_error(&e)))?;
-        for row in &sequences {
-            restore += &row.get::<_, String>(0);
-        }
+        let sequences: String = sequences.iter().map(|r| r.get::<_, String>(0)).collect();
         db.client
             .simple_query(&save)
             .await
@@ -408,7 +414,8 @@ impl Snapshot {
             db.client
                 .execute(
                     &format!("INSERT INTO {SCHEMA}.restore_sql VALUES ($1)"),
-                    &[&restore],
+                    // Recovery also drops the copy, before the sequences.
+                    &[&format!("{rows}{}{sequences}", drop_both())],
                 )
                 .await
                 .map_err(|e| format!("cannot save the start data: {}", db_error(&e)))?;
@@ -416,7 +423,8 @@ impl Snapshot {
         Ok(Snapshot {
             schema,
             tables,
-            restore,
+            rows,
+            sequences,
         })
     }
 
@@ -432,24 +440,32 @@ impl Snapshot {
                 // this login's rights, so a table another role made could
                 // smuggle in any command.
                 &format!(
-                    "SELECT EXISTS (SELECT 1 FROM pg_class c
-                                    JOIN pg_roles r ON r.oid = c.relowner
-                                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    "SELECT EXISTS (SELECT 1 FROM pg_namespace n
                                     JOIN pg_roles o ON o.oid = n.nspowner
-                                    WHERE c.oid = to_regclass('{SCHEMA}.restore_sql')
-                                      AND r.rolsuper AND o.rolsuper
+                                    WHERE n.nspname = '{SCHEMA}' AND o.rolsuper
+                                      -- The SQL and the saved rows it reads are one
+                                      -- unit: every table in the schema must be
+                                      -- superuser-owned and closed to other roles.
+                                      AND NOT EXISTS (
+                                          SELECT 1 FROM pg_class c
+                                          JOIN pg_roles r ON r.oid = c.relowner
+                                          WHERE c.relnamespace = n.oid
+                                            AND (NOT r.rolsuper OR EXISTS (
+                                                SELECT 1 FROM pg_roles x
+                                                WHERE NOT x.rolsuper
+                                                  -- Built-in roles such as pg_write_all_data
+                                                  -- can write every table by design.
+                                                  AND x.rolname NOT LIKE 'pg\\_%'
+                                                  AND (has_table_privilege(x.oid, c.oid,
+                                                           'INSERT, UPDATE, DELETE, TRUNCATE')
+                                                       -- A grant on one column is enough too.
+                                                       OR has_any_column_privilege(x.oid, c.oid,
+                                                           'INSERT, UPDATE')))))
                                       AND NOT EXISTS (
                                           SELECT 1 FROM pg_roles x
                                           WHERE NOT x.rolsuper
-                                            -- Built-in roles such as pg_write_all_data
-                                            -- can write every table by design.
                                             AND x.rolname NOT LIKE 'pg\\_%'
-                                            AND (has_table_privilege(x.oid, c.oid,
-                                                     'INSERT, UPDATE, DELETE, TRUNCATE')
-                                                 -- A grant on one column is enough too.
-                                                 OR has_any_column_privilege(x.oid, c.oid,
-                                                     'INSERT, UPDATE')
-                                                 OR has_schema_privilege(x.oid, n.oid, 'CREATE')))),
+                                            AND has_schema_privilege(x.oid, n.oid, 'CREATE'))),
                             to_regclass('{SCHEMA}.restore_sql') IS NOT NULL"
                 ),
                 &[],
@@ -476,10 +492,9 @@ impl Snapshot {
         let Some(row) = row else {
             return Ok(false);
         };
+        // It restores and drops the copy in one Query, so one transaction:
+        // a stop between the two cannot leave a done restore to do again.
         let sql: String = row.get(0);
-        // Restore and drop in one Query, so one transaction: a stop between
-        // the two cannot leave a done restore that the next run does again.
-        let sql = format!("{sql} DROP SCHEMA IF EXISTS {SCHEMA}, {PREFIX_SCHEMA} CASCADE;");
         db.client.simple_query(&sql).await.map_err(|e| {
             format!(
                 "an earlier run stopped before it put the data back, and its saved \
@@ -494,7 +509,7 @@ impl Snapshot {
     /// Put the start data back, in one transaction.
     pub async fn restore(&self, db: &Db) -> Result<(), String> {
         db.client
-            .simple_query(&self.restore)
+            .simple_query(&format!("{}{}", self.rows, self.sequences))
             .await
             .map(|_| ())
             .map_err(|e| format!("cannot reset the data: {}", db_error(&e)))
@@ -503,10 +518,13 @@ impl Snapshot {
     /// Put the start data back and drop the saved copy, in one transaction,
     /// so the saved restore SQL is gone exactly when it has run.
     pub async fn restore_and_remove(&self, db: &Db) -> Result<(), String> {
+        // The drop comes before the sequences: if it cannot get its lock,
+        // the transaction fails before any `setval` runs.
         let sql = format!(
-            "{} DROP SCHEMA IF EXISTS {} CASCADE;",
-            self.restore,
-            self.schemas()
+            "{}DROP SCHEMA IF EXISTS {} CASCADE;{}",
+            self.rows,
+            self.schemas(),
+            self.sequences
         );
         db.client
             .simple_query(&sql)
