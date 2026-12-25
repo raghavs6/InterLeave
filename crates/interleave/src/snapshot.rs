@@ -103,7 +103,8 @@ pub(crate) fn hide_password(dsn: &str) -> String {
     let Some((scheme, rest)) = url else {
         // key=value settings allow spaces and quotes around a value; rather
         // than parse that grammar, show none of it when a password is in it.
-        return if dsn.contains("password") {
+        // Another scheme (`mysql://u:pw@h`) is hidden when it has a login.
+        return if dsn.contains("password") || (dsn.contains("://") && dsn.contains('@')) {
             "(connection settings with a password, not shown)".to_string()
         } else {
             dsn.to_string()
@@ -654,6 +655,15 @@ mod tests {
         assert_eq!(
             hide_password("postgres://u:pa/ss@host/db"),
             "postgres://u:***@host/db"
+        );
+        // Another scheme is not parsed; with a login, none of it is shown.
+        assert_eq!(
+            hide_password("mysql://u:pw@127.0.0.1/db"),
+            "(connection settings with a password, not shown)"
+        );
+        assert_eq!(
+            hide_password("mysql://127.0.0.1/db"),
+            "mysql://127.0.0.1/db"
         );
         // key=value settings whose password holds "://" are not a URL.
         assert!(!hide_password("host=h password='a://b@c'").contains("a://b"));
