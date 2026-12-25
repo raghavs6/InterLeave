@@ -23,7 +23,7 @@ python reset.py --template        # build the vulnshop database (needs Postgres 
 interleave run                    # reads interleave.yaml in this folder
 ```
 
-InterLeave starts the app, records the requests that `record_demo.py` sends, and attacks each suspect. It finds `/redeem`, `/buy`, `/transfer` and `/oncall/leave` (write skew, from doctors 1 and 2 together), calls every safe twin safe, and exits 1. The files are in `interleave-out/`. The sections below do the same steps by hand.
+InterLeave starts the app, records the requests that `record_demo.py` sends, and attacks each suspect. It finds `/redeem`, `/buy`, `/transfer` and `/oncall/leave` (write skew, from doctors 1 and 2 together), calls the safe twins it tests safe (`/transfer_safe` writes in one statement, so it is not a suspect), and exits 1. The files are in `interleave-out/`. The sections below do the same steps by hand.
 
 ## Endpoints
 
