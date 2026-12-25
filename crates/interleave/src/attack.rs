@@ -168,6 +168,7 @@ async fn pair(
 ) -> ([Result<u16, String>; 2], Outcome) {
     gate.arm(HoldPoint {
         sql: candidate.write.sql.clone(),
+        fingerprint: candidate.write.fingerprint.clone(),
         occurrence: candidate.write.occurrence,
     });
     let a = send(client, request, config, Duration::ZERO);

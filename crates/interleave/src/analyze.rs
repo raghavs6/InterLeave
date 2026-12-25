@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::scenario::Scenario;
 
 /// The `candidates.json` format version. Bump it when a field changes meaning.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The fields of a `trace.jsonl` line that the analyzer uses (D-049, D-090).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -94,9 +94,10 @@ pub struct Point {
     pub index: usize,
     pub sql: String,
     pub fingerprint: String,
-    /// Which run of this exact SQL it is in the request: 1 = the first. The
-    /// gate holds before this run of `write` (D-112). Files from before this
-    /// field read as 1.
+    /// Which run of a statement with this fingerprint it is in the request:
+    /// 1 = the first. The gate holds before this run of `write` (D-112,
+    /// D-130). A statement that does not parse has no fingerprint; then its
+    /// exact text counts. Files from before this field read as 1.
     #[serde(default = "first")]
     pub occurrence: u32,
 }
@@ -511,9 +512,15 @@ fn request_candidates(steps: &[Step]) -> Vec<Found> {
 
 fn point(steps: &[Step], index: usize) -> Point {
     let step = &steps[index];
+    // Count by fingerprint, as the gate matches (D-130): an ORM that puts
+    // values in the SQL text sends a new text on every run.
+    let key = |s: &Step| match &s.parsed {
+        Some(p) if !p.fingerprint.is_empty() => p.fingerprint.clone(),
+        _ => s.line.sql.clone(),
+    };
     let same = steps[..=index]
         .iter()
-        .filter(|s| s.line.sql == step.line.sql)
+        .filter(|s| key(s) == key(step))
         .count();
     Point {
         occurrence: u32::try_from(same).unwrap_or(u32::MAX),
@@ -1017,6 +1024,19 @@ mod tests {
                 .occurrence,
             1
         );
+    }
+
+    #[test]
+    fn occurrence_counts_by_fingerprint_not_text() {
+        // An ORM that puts values in the text: two writes of one shape (D-130).
+        let t = trace(&[
+            (Some(1), "UPDATE t SET a = 1, at = '10:00' WHERE id = 7"),
+            (Some(1), "SELECT a FROM t WHERE id = 7"),
+            (Some(1), "UPDATE t SET a = 2, at = '10:01' WHERE id = 7"),
+        ]);
+        let out = analyze(&t, &scenario(vec![request(1, "POST", "/x")]));
+        let c = &out.candidates[0];
+        assert_eq!((c.write.index, c.write.occurrence), (2, 2));
     }
 
     #[test]
