@@ -22,6 +22,7 @@ mod frame;
 mod gate;
 mod http;
 mod locks;
+pub mod run;
 mod scenario;
 pub mod session;
 mod snapshot;
@@ -60,6 +61,13 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Write a commented interleave.yaml to fill in. Start here.
+    Init(InitArgs),
+    /// Do it all, from interleave.yaml: start the app through the proxy,
+    /// record the requests that the record command sends, find the
+    /// candidates, and prove each one. Exit 1 if a race bug is proved, 2 on
+    /// a tool error.
+    Run(RunArgs),
     /// Run a passthrough proxy between the app and Postgres.
     Proxy(ProxyArgs),
     /// Record mode: an HTTP proxy in front of the app and the SQL proxy behind
@@ -72,6 +80,22 @@ pub enum Command {
     /// other, then together while the gate holds the first copy before its
     /// write, and compare. Exit 1 if a race bug is proved, 2 on a tool error.
     Attack(AttackArgs),
+}
+
+/// Flags for `interleave init`.
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// The file to write. An existing file is never replaced.
+    #[arg(long, default_value = "interleave.yaml")]
+    pub config: PathBuf,
+}
+
+/// Flags for `interleave run`. Everything else is in the settings file (D-135).
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// The settings file (`interleave init` writes one).
+    #[arg(long, default_value = "interleave.yaml")]
+    pub config: PathBuf,
 }
 
 /// Flags for `interleave attack` (D-117, D-125). The SQL side has the proxy's flags,

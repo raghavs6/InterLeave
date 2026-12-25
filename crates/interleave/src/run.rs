@@ -1,0 +1,719 @@
+//! `interleave run` and `interleave init` (phase 8, D-135 to D-138): the
+//! whole tool in one command, from one settings file.
+//!
+//! `interleave run` reads `interleave.yaml`, then:
+//!
+//! 1. starts the record proxies and the app (pointed at the proxy);
+//! 2. saves the start data, runs the record command, stops the app;
+//! 3. analyzes the recording;
+//! 4. starts the attack proxy and the app again, attacks every candidate
+//!    from the start data, stops the app, and puts the start data back.
+//!
+//! Every file goes to one folder (`interleave-out/` by default), so the
+//! steps can also be rerun one by one with `record`, `analyze` and `attack`.
+
+use std::future::Future;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::Deserialize;
+use tokio::process::{Child, Command};
+use tokio::sync::watch;
+
+use crate::analyze;
+use crate::scenario::Scenario;
+use crate::session::{self, BoxError};
+use crate::snapshot::{Db, Snapshot};
+use crate::verdict::Report;
+use crate::{AttackArgs, ProxyArgs, RecordArgs};
+
+/// The `interleave.yaml` format version. Bump it when a field changes meaning.
+pub const CONFIG_VERSION: u32 = 1;
+
+/// `interleave.yaml` (D-135).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub version: u32,
+    /// The app's test database, as a URL, with a superuser login.
+    pub database: String,
+    pub app: AppConfig,
+    /// A shell command that sends the requests to record, to `$INTERLEAVE_URL`.
+    /// `None`: the person sends them by hand and presses Enter.
+    #[serde(default)]
+    pub record: Option<String>,
+    /// SQL checks that must be true after any run (D-010).
+    #[serde(default)]
+    pub invariants: Vec<String>,
+    /// Where the SQL proxy listens; the app connects here.
+    #[serde(default = "default_proxy")]
+    pub proxy: SocketAddr,
+    /// Where the recorder listens; the record command sends requests here.
+    #[serde(default = "default_recorder")]
+    pub recorder: SocketAddr,
+    /// The folder for every file a run writes.
+    #[serde(default = "default_out")]
+    pub out: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppConfig {
+    /// A shell command that starts the app in the foreground.
+    pub command: String,
+    /// Where the app listens for HTTP.
+    pub address: SocketAddr,
+    /// Seconds the app has to start accepting connections.
+    #[serde(default = "default_wait")]
+    pub wait_seconds: u64,
+}
+
+fn default_proxy() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 6432))
+}
+
+fn default_recorder() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 8080))
+}
+
+fn default_out() -> PathBuf {
+    PathBuf::from("interleave-out")
+}
+
+fn default_wait() -> u64 {
+    60
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Config, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            format!(
+                "{}: {e} (run `interleave init` to write one)",
+                path.display()
+            )
+        })?;
+        let config: Config =
+            yaml_serde::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if config.version != CONFIG_VERSION {
+            return Err(format!(
+                "{}: version {} (this build reads {CONFIG_VERSION})",
+                path.display(),
+                config.version
+            ));
+        }
+        Ok(config)
+    }
+}
+
+/// What InterLeave makes of the `database` URL (D-136).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Database {
+    /// The real Postgres, where the proxy connects.
+    pub upstream: SocketAddr,
+    /// InterLeave's own login, straight to Postgres (saves, resets, lock checks).
+    pub direct: String,
+    /// The same URL with the proxy's address, for the app. `sslmode=disable`
+    /// is added if no sslmode is given, because the proxy has no TLS.
+    pub for_app: String,
+}
+
+/// Split `scheme://[user[:password]@]host[:port][/db][?options]`, and build
+/// the two URLs. A scheme like `postgresql+psycopg` (SQLAlchemy) is kept for
+/// the app and cut to `postgresql` for InterLeave's own login.
+pub fn parse_database(url: &str, proxy: SocketAddr) -> Result<Database, String> {
+    let bad = |why: &str| format!("database {url:?}: {why}");
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| bad("expected a URL like postgres://user@127.0.0.1:5432/db"))?;
+    if !scheme.starts_with("postgres") {
+        return Err(bad("the scheme must be postgres:// or postgresql://"));
+    }
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let (user, host_port) = match authority.rsplit_once('@') {
+        Some((user, host_port)) => (Some(user), host_port),
+        None => (None, authority),
+    };
+    if host_port.contains(',') {
+        return Err(bad("name one host only"));
+    }
+    // `[::1]:5432` or `host:5432` or `host`.
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => (
+            host,
+            port.parse::<u16>()
+                .map_err(|_| bad("the port is not a number"))?,
+        ),
+        _ => (host_port, 5432),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || host.starts_with('%') {
+        return Err(bad(
+            "name a TCP host: InterLeave cannot reach a Unix socket",
+        ));
+    }
+    let upstream = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| bad(&format!("cannot resolve {host}: {e}")))?
+        .next()
+        .ok_or_else(|| bad(&format!("{host} has no address")))?;
+    let login = user.map(|u| format!("{u}@")).unwrap_or_default();
+    let mut for_app = format!("{scheme}://{login}{proxy}{tail}");
+    if !tail.contains("sslmode=") {
+        for_app += if tail.contains('?') { "&" } else { "?" };
+        for_app += "sslmode=disable";
+    }
+    Ok(Database {
+        upstream,
+        direct: format!("postgresql://{rest}"),
+        for_app,
+    })
+}
+
+/// A shell command in its own process group, so a stop reaches every
+/// process it started (`npm start` starts node, which starts more).
+struct Process {
+    child: Child,
+    name: &'static str,
+    group: Option<u32>,
+}
+
+impl Process {
+    fn spawn(name: &'static str, mut command: Command) -> Result<Process, String> {
+        command.process_group(0).kill_on_drop(true);
+        let child = command
+            .spawn()
+            .map_err(|e| format!("cannot start the {name}: {e}"))?;
+        let group = child.id();
+        Ok(Process { child, name, group })
+    }
+
+    /// Start `line` with `sh -c`, with `env` added, output to `log` (or
+    /// this terminal if `None`).
+    fn shell(
+        name: &'static str,
+        line: &str,
+        env: &[(&str, String)],
+        log: Option<&Path>,
+    ) -> Result<Process, String> {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(line).stdin(Stdio::null());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        if let Some(log) = log {
+            let file = std::fs::File::create(log)
+                .map_err(|e| format!("cannot create {}: {e}", log.display()))?;
+            let copy = file
+                .try_clone()
+                .map_err(|e| format!("cannot create {}: {e}", log.display()))?;
+            command.stdout(file).stderr(copy);
+        }
+        Process::spawn(name, command)
+    }
+
+    /// Send `signal` to the whole group. With the `kill` program, because
+    /// sending a signal from Rust needs `unsafe` or a new crate (D-137).
+    fn signal(&self, signal: &str) {
+        if let Some(group) = self.group {
+            let _ = std::process::Command::new("kill")
+                .args([signal, "--", &format!("-{group}")])
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    /// Ask the group to stop (SIGTERM); after 10 s, force it (SIGKILL).
+    async fn stop(mut self) {
+        self.signal("-TERM");
+        if tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "interleave: the {} did not stop in 10 s; killing it",
+                self.name
+            );
+            self.signal("-KILL");
+            let _ = self.child.wait().await;
+        }
+        // The leader is gone; children that ignored SIGTERM must go too.
+        self.signal("-KILL");
+        self.group = None;
+    }
+}
+
+impl Drop for Process {
+    /// An early return or a panic must not leave the app running.
+    fn drop(&mut self) {
+        self.signal("-KILL");
+    }
+}
+
+/// Wait until the app accepts TCP connections. Fail at once if it exits.
+async fn wait_for_app(
+    app: &mut Process,
+    address: SocketAddr,
+    wait: Duration,
+    log: &Path,
+) -> Result<(), String> {
+    let see_log = format!("see {}", log.display());
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        if tokio::net::TcpStream::connect(address).await.is_ok() {
+            return Ok(());
+        }
+        if let Ok(Some(status)) = app.child.try_wait() {
+            return Err(format!(
+                "the app exited ({status}) before it listened on {address}; {see_log}"
+            ));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the app did not listen on {address} within {} s; {see_log} (raise app.wait_seconds if it is slow)",
+                wait.as_secs()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A stop request (Ctrl-C or SIGTERM) that many steps can wait for.
+#[derive(Clone)]
+struct Stop(watch::Receiver<bool>);
+
+impl Stop {
+    fn new(signal: impl Future<Output = ()> + Send + 'static) -> Stop {
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            signal.await;
+            let _ = tx.send(true);
+        });
+        Stop(rx)
+    }
+
+    async fn wait(mut self) {
+        // An error means the signal task is gone: it can never fire.
+        if self.0.wait_for(|stopped| *stopped).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        *self.0.borrow()
+    }
+}
+
+const STOPPED: &str = "stopped by a signal before the verdict";
+
+/// The paths of one run, all in the `out` folder.
+struct Files {
+    trace: PathBuf,
+    scenario: PathBuf,
+    candidates: PathBuf,
+    attack_trace: PathBuf,
+    report_md: PathBuf,
+    report_json: PathBuf,
+    app_record_log: PathBuf,
+    app_attack_log: PathBuf,
+}
+
+impl Files {
+    fn new(out: &Path) -> Files {
+        Files {
+            trace: out.join("trace.jsonl"),
+            scenario: out.join("scenario.yaml"),
+            candidates: out.join("candidates.json"),
+            attack_trace: out.join("attack-trace.jsonl"),
+            report_md: out.join("report.md"),
+            report_json: out.join("report.json"),
+            app_record_log: out.join("app-record.log"),
+            app_attack_log: out.join("app-attack.log"),
+        }
+    }
+}
+
+/// Fixed settings for a run; the flags of `record` and `attack` keep them.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+const RESET_TIMEOUT: Duration = Duration::from_secs(10);
+const HOLD_TIMEOUT: Duration = Duration::from_secs(3);
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `interleave run`. Returns the report; the caller prints it and picks the
+/// exit code.
+pub async fn run(
+    config_path: &Path,
+    signal: impl Future<Output = ()> + Send + 'static,
+) -> Result<Report, BoxError> {
+    let config = Config::load(config_path)?;
+    let database = parse_database(&config.database, config.proxy)?;
+    std::fs::create_dir_all(&config.out)
+        .map_err(|e| format!("cannot create {}: {e}", config.out.display()))?;
+    let files = Files::new(&config.out);
+    let stop = Stop::new(signal);
+    // Fail early on a bad login, before the app starts.
+    let db = Db::connect(&database.direct).await?;
+    let app_env = vec![
+        ("DATABASE_URL", database.for_app.clone()),
+        ("INTERLEAVE_DATABASE_URL", database.for_app.clone()),
+        ("PGHOST", config.proxy.ip().to_string()),
+        ("PGPORT", config.proxy.port().to_string()),
+        ("PGSSLMODE", "disable".to_string()),
+    ];
+    let wait = Duration::from_secs(config.app.wait_seconds.max(1));
+
+    eprintln!("interleave: [1/3] record");
+    let record_args = RecordArgs {
+        sql: ProxyArgs {
+            listen: config.proxy,
+            upstream: database.upstream,
+            trace: files.trace.clone(),
+            startup_timeout: STARTUP_TIMEOUT,
+        },
+        http_listen: config.recorder,
+        app: config.app.address,
+        max_body: 1024 * 1024,
+        scenario: files.scenario.clone(),
+    };
+    let mut saved: Option<Snapshot> = None;
+    let mut step: Result<(), String> = Ok(());
+    let recorded = session::record(record_args, async {
+        step = record_step(&config, &db, &app_env, &files, wait, &stop, &mut saved).await;
+    })
+    .await;
+    // From here on, the start data is ours to put back on every path.
+    let Some(snapshot) = saved else {
+        step?;
+        recorded?;
+        return Err("the start data was not saved".into());
+    };
+    let result: Result<Report, BoxError> = async {
+        step?;
+        let recorded = recorded?;
+        if recorded.recorded.requests == 0 {
+            return Err(format!(
+                "no requests were recorded. The record command must send its requests to \
+                 $INTERLEAVE_URL (http://{}), not to the app",
+                config.recorder
+            )
+            .into());
+        }
+        eprintln!("interleave: [2/3] analyze");
+        let found = analyze::analyze_files(&files.trace, &files.scenario, &files.candidates)?;
+        eprint!("{}", analyze::summary(&found));
+        // The invariants live in interleave.yaml, so a new recording keeps them.
+        let mut scenario = Scenario::load(&files.scenario)?;
+        scenario.invariants = config.invariants.clone();
+        scenario.save(&files.scenario).await?;
+        if found.candidates.is_empty() {
+            let report = Report::new(Vec::new());
+            session::write_reports(&report, &files.report_md, &files.report_json)?;
+            return Ok(report);
+        }
+        if stop.stopped() {
+            return Err(STOPPED.into());
+        }
+        eprintln!("interleave: [3/3] attack");
+        let attack_args = AttackArgs {
+            listen: config.proxy,
+            upstream: database.upstream,
+            trace: files.attack_trace.clone(),
+            startup_timeout: STARTUP_TIMEOUT,
+            app: config.app.address,
+            candidates: files.candidates.clone(),
+            scenario: files.scenario.clone(),
+            only: None,
+            spread_ms: 0,
+            hold_timeout: HOLD_TIMEOUT,
+            db: database.direct.clone(),
+            reset_timeout: RESET_TIMEOUT,
+            report_md: files.report_md.clone(),
+            report_json: files.report_json.clone(),
+            lock_poll_ms: 10,
+            app_wait: wait,
+            answer_timeout: ANSWER_TIMEOUT,
+        };
+        // The app must not see the used-up data while it starts (it may cache it).
+        snapshot.restore(&db).await?;
+        let mut app: Option<Process> = None;
+        let report = session::attack(
+            attack_args,
+            Some((&db, &snapshot)),
+            || {
+                app = Some(Process::shell(
+                    "app",
+                    &config.app.command,
+                    &app_env,
+                    Some(&files.app_attack_log),
+                )?);
+                Ok(())
+            },
+            stop.clone().wait(),
+        )
+        .await;
+        if let Some(app) = app {
+            app.stop().await;
+        }
+        report.map_err(|e| {
+            format!(
+                "{e} (the app's output is in {})",
+                files.app_attack_log.display()
+            )
+            .into()
+        })
+    }
+    .await;
+    // Put the start data back, and drop the saved copy, whatever happened.
+    let put_back = session::put_back(&db, &snapshot).await;
+    let report = result?;
+    put_back?;
+    Ok(report)
+}
+
+/// The record step, run while the record proxies listen: start the app,
+/// save the start data into `saved`, send the requests, stop the app.
+async fn record_step(
+    config: &Config,
+    db: &Db,
+    app_env: &[(&str, String)],
+    files: &Files,
+    wait: Duration,
+    stop: &Stop,
+    saved: &mut Option<Snapshot>,
+) -> Result<(), String> {
+    let mut app = Process::shell(
+        "app",
+        &config.app.command,
+        app_env,
+        Some(&files.app_record_log),
+    )?;
+    let result = async {
+        tokio::select! {
+            r = wait_for_app(&mut app, config.app.address, wait, &files.app_record_log) => r?,
+            () = stop.clone().wait() => return Err(STOPPED.to_string()),
+        }
+        // After the app is up: an app may write at start (migrations, seeds).
+        *saved = Some(Snapshot::take(db, RESET_TIMEOUT).await?);
+        let url = format!("http://{}", config.recorder);
+        match &config.record {
+            Some(line) => {
+                eprintln!("interleave: running the record command: {line}");
+                let env = [("INTERLEAVE_URL", url)];
+                let mut driver = Process::shell("record command", line, &env, None)?;
+                let status = tokio::select! {
+                    status = driver.child.wait() => status.map_err(|e| e.to_string())?,
+                    () = stop.clone().wait() => {
+                        driver.stop().await;
+                        return Err(STOPPED.to_string());
+                    }
+                };
+                if !status.success() {
+                    // Its requests were still recorded; a failed test does not spoil them.
+                    eprintln!(
+                        "interleave: the record command ended with {status}; going on with \
+                         what it recorded"
+                    );
+                }
+            }
+            None => {
+                eprintln!(
+                    "interleave: send the requests to record to {url} (not to the app), \
+                     then press Enter"
+                );
+                let mut line = String::new();
+                let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+                tokio::select! {
+                    r = tokio::io::AsyncBufReadExt::read_line(&mut stdin, &mut line) => {
+                        r.map_err(|e| e.to_string())?;
+                    }
+                    () = stop.clone().wait() => return Err(STOPPED.to_string()),
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+    app.stop().await;
+    result
+}
+
+/// `interleave init`: write a commented `interleave.yaml` to fill in (D-138).
+/// Guesses from the folder and from `$DATABASE_URL`; never replaces a file.
+pub fn init(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        return Err(format!("{} already exists; not replaced", path.display()));
+    }
+    let database = std::env::var("DATABASE_URL")
+        .ok()
+        .filter(|url| parse_database(url, default_proxy()).is_ok())
+        .unwrap_or_else(|| "postgres://postgres:postgres@127.0.0.1:5432/myapp_test".into());
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (command, address) = if dir.join("package.json").exists() {
+        ("npm start", "127.0.0.1:3000")
+    } else if dir.join("manage.py").exists() {
+        (
+            "python manage.py runserver 127.0.0.1:8000 --noreload",
+            "127.0.0.1:8000",
+        )
+    } else if dir.join("Gemfile").exists() {
+        ("bin/rails server -p 3000", "127.0.0.1:3000")
+    } else {
+        ("./start-app.sh", "127.0.0.1:8000")
+    };
+    let text = format!(
+        "# InterLeave settings. Run `interleave run` in this folder.
+# Use a TEST database only: InterLeave changes its data on purpose.
+version: 1
+
+# Your app's test database, with a superuser login. InterLeave saves its data
+# before the run, resets it between tries, and puts it back at the end.
+database: {database}
+
+app:
+  # How to start your app in the foreground. InterLeave starts it with
+  # DATABASE_URL (and INTERLEAVE_DATABASE_URL, PGHOST, PGPORT) pointed at
+  # InterLeave's proxy. If your app reads another variable, map it:
+  #   command: DB_URL=$INTERLEAVE_DATABASE_URL npm start
+  command: {command}
+  # Where your app listens for HTTP.
+  address: {address}
+  # Seconds your app may take to start.
+  wait_seconds: 60
+
+# A command that sends the requests to test (your API tests, a script, curl).
+# It must send them to $INTERLEAVE_URL, not to the app. Leave it out to send
+# them by hand; InterLeave then waits until you press Enter.
+# record: pytest tests/api --base-url $INTERLEAVE_URL
+
+# SQL checks that must be true after any run (optional). Each one returns one
+# boolean. A check that holds one request after the other but fails when two
+# requests run together is proof of a race bug.
+invariants: []
+#  - SELECT count(*) <= 1 FROM redemptions WHERE code = 'SAVE10'
+"
+    );
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    eprintln!(
+        "interleave: wrote {}; fill in database, app and record, then run `interleave run`",
+        path.display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proxy() -> SocketAddr {
+        "127.0.0.1:6432".parse().unwrap()
+    }
+
+    #[test]
+    fn a_database_url_gives_the_upstream_and_both_urls() {
+        let db = parse_database("postgres://shop:secret@127.0.0.1:5433/shop_test", proxy())
+            .expect("valid");
+        assert_eq!(db.upstream, "127.0.0.1:5433".parse().unwrap());
+        assert_eq!(
+            db.direct,
+            "postgresql://shop:secret@127.0.0.1:5433/shop_test"
+        );
+        assert_eq!(
+            db.for_app,
+            "postgres://shop:secret@127.0.0.1:6432/shop_test?sslmode=disable"
+        );
+    }
+
+    #[test]
+    fn options_and_driver_schemes_are_kept_for_the_app() {
+        let db = parse_database(
+            "postgresql+psycopg://u@localhost/db?application_name=x",
+            proxy(),
+        )
+        .expect("valid");
+        assert_eq!(db.upstream.port(), 5432);
+        assert!(db.upstream.ip().is_loopback());
+        assert_eq!(db.direct, "postgresql://u@localhost/db?application_name=x");
+        assert_eq!(
+            db.for_app,
+            "postgresql+psycopg://u@127.0.0.1:6432/db?application_name=x&sslmode=disable"
+        );
+        // A given sslmode is the user's choice.
+        let db =
+            parse_database("postgres://u@[::1]:5432/db?sslmode=disable", proxy()).expect("valid");
+        assert_eq!(db.upstream, "[::1]:5432".parse().unwrap());
+        assert_eq!(db.for_app, "postgres://u@127.0.0.1:6432/db?sslmode=disable");
+        // A password with an @ in it: the last @ ends the login.
+        let db = parse_database("postgres://u:p@ss@127.0.0.1/db", proxy()).expect("valid");
+        assert_eq!(
+            db.for_app,
+            "postgres://u:p@ss@127.0.0.1:6432/db?sslmode=disable"
+        );
+    }
+
+    #[test]
+    fn a_bad_database_url_is_an_error_that_says_why() {
+        for (url, why) in [
+            ("host=127.0.0.1 dbname=x", "expected a URL"),
+            ("mysql://u@127.0.0.1/db", "scheme"),
+            ("postgres://u@127.0.0.1:abc/db", "port"),
+            ("postgres://u@h1:5432,h2:5432/db", "one host"),
+            ("postgres:///db?host=/tmp", "TCP host"),
+        ] {
+            let err = parse_database(url, proxy()).unwrap_err();
+            assert!(err.contains(why), "{url}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_config_reads_with_defaults_and_rejects_typos() {
+        let dir = std::env::temp_dir().join(format!(
+            "interleave-config-{}-{}",
+            std::process::id(),
+            crate::trace::now_us()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("interleave.yaml");
+        std::fs::write(
+            &path,
+            "version: 1\ndatabase: postgres://u@127.0.0.1/db\napp:\n  command: ./app\n  address: 127.0.0.1:8000\n",
+        )
+        .unwrap();
+        let config = Config::load(&path).expect("load");
+        assert_eq!(config.proxy, default_proxy());
+        assert_eq!(config.recorder, default_recorder());
+        assert_eq!(config.out, PathBuf::from("interleave-out"));
+        assert_eq!(config.app.wait_seconds, 60);
+        assert_eq!(config.record, None);
+        // A misspelled key is an error, not a silent default.
+        std::fs::write(
+            &path,
+            "version: 1\ndatabase: x\napp:\n  command: ./app\n  adress: 127.0.0.1:8000\n",
+        )
+        .unwrap();
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.contains("adress"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn init_writes_a_file_that_loads_and_never_replaces_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "interleave-init-{}-{}",
+            std::process::id(),
+            crate::trace::now_us()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        let path = dir.join("interleave.yaml");
+        init(&path).expect("init");
+        let config = Config::load(&path).expect("the template loads as it is");
+        assert_eq!(config.app.command, "npm start");
+        assert!(init(&path).unwrap_err().contains("already exists"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

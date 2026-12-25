@@ -1,0 +1,29 @@
+# InterLeave settings for vulnshop. From this folder:
+#   pip install -r requirements.txt
+#   python reset.py --template
+#   interleave run
+# Test database only: InterLeave changes its data on purpose.
+version: 1
+
+# vulnshop's database, as the postgres superuser.
+database: postgresql://postgres@127.0.0.1:5432/vulnshop
+
+app:
+  # InterLeave sets DATABASE_URL to its proxy; app.py reads it.
+  command: python -m uvicorn app:app --port 8000
+  address: 127.0.0.1:8000
+
+# One request per endpoint, sent to $INTERLEAVE_URL (the recorder).
+record: python record_demo.py
+
+# Each check holds one request after the other. A check that fails only when
+# two requests run together proves a race bug.
+invariants:
+  - "SELECT count(*) <= 1 FROM redemptions WHERE code = 'SAVE10'"
+  - "SELECT count(*) <= 1 FROM redemptions_safe WHERE code = 'SAFE10'"
+  - "SELECT stock >= 0 AND stock + (SELECT count(*) FROM orders WHERE product_id = 1) = 1 FROM products WHERE id = 1"
+  - "SELECT stock >= 0 AND stock + (SELECT count(*) FROM orders WHERE product_id = 2) = 1 FROM products WHERE id = 2"
+  - "SELECT sum(balance) = 100 AND min(balance) >= 0 FROM accounts WHERE id IN (1, 2)"
+  - "SELECT sum(balance) = 100 AND min(balance) >= 0 FROM accounts WHERE id IN (3, 4)"
+  - "SELECT count(*) >= 1 FROM doctors WHERE shift = 'racy' AND on_call"
+  - "SELECT count(*) >= 1 FROM doctors WHERE shift = 'safe' AND on_call"

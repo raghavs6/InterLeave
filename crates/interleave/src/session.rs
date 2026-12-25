@@ -137,15 +137,18 @@ pub async fn record(
     Ok(RecordOutcome { recorded, written })
 }
 
-/// Run the SQL proxy with the gate, wait for the app, save the start data
-/// (or use `start`, saved earlier), judge each candidate, write the reports,
-/// put the start data back, and stop. `on_listening` runs once the proxy
-/// listens: `interleave run` starts the app there. If `stop` finishes first
-/// (a signal), the data is still put back and there is no verdict (an error,
-/// so CI never reads it as a pass).
+/// Run the SQL proxy with the gate, wait for the app, save the start data,
+/// judge each candidate, write the reports, put the start data back, and
+/// stop. If `stop` finishes first (a signal), the data is still put back
+/// and there is no verdict (an error, so CI never reads it as a pass).
+///
+/// `interleave run` passes `start`, the start data it saved before it
+/// recorded, and `on_listening`, which starts the app once the proxy
+/// listens. Then the caller owns the saved data: this function resets to it
+/// but neither puts it back at the end nor removes it.
 pub async fn attack(
     args: AttackArgs,
-    start: Option<(Db, Snapshot)>,
+    start: Option<(&Db, &Snapshot)>,
     on_listening: impl FnOnce() -> Result<(), String>,
     stop: impl Future<Output = ()>,
 ) -> Result<Report, BoxError> {
@@ -189,11 +192,11 @@ pub async fn attack(
             .await
             .map_err(|e| e.to_string())?;
         match start {
-            Some(saved) => Ok(saved),
+            Some(_) => Ok(None),
             None => {
                 let db = Db::connect(&args.db).await?;
                 let snapshot = Snapshot::take(&db, args.reset_timeout).await?;
-                Ok::<_, String>((db, snapshot))
+                Ok::<_, String>(Some((db, snapshot)))
             }
         }
     };
@@ -206,8 +209,12 @@ pub async fn attack(
     match ready {
         None => {}
         Some(Err(e)) => outcome = Err(e),
-        Some(Ok((db, snapshot))) => {
-            let driver = attack::run(&candidates, &scenario, &gate, &db, &snapshot, &config);
+        Some(Ok(owned)) => {
+            // `setup` took the start data exactly when none was given.
+            let Some((db, snapshot)) = owned.as_ref().map(|(d, s)| (d, s)).or(start) else {
+                return Err("no start data".into());
+            };
+            let driver = attack::run(&candidates, &scenario, &gate, db, snapshot, &config);
             outcome = tokio::select! {
                 report = driver => report,
                 () = &mut stop => stopped(),
@@ -215,8 +222,10 @@ pub async fn attack(
             // A signal can stop the driver mid-pair: let go of a held copy
             // first, or its open transaction would block the reset.
             gate.disarm();
-            // Leave the database as it was at the start, then drop the copy.
-            if let Err(e) = put_back(&db, &snapshot).await
+            // Leave the database as it was at the start, then drop the copy,
+            // if it is ours.
+            if owned.is_some()
+                && let Err(e) = put_back(db, snapshot).await
                 && outcome.is_ok()
             {
                 outcome = Err(e);

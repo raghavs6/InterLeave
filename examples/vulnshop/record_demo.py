@@ -11,10 +11,13 @@ Standard library only.
 """
 
 import argparse
+import os
 import urllib.error
 import urllib.request
 
 # One call per endpoint, racy then safe, in the same order as the trace tests.
+# The second doctor of each rota comes last: `interleave run` pairs two calls
+# of one route with different values, which write skew needs (D-139).
 PATHS = [
     "/redeem?code=SAVE10",
     "/redeem_safe?code=SAFE10",
@@ -24,6 +27,8 @@ PATHS = [
     "/transfer_safe?src=3&dst=4&amount=60",
     "/oncall/leave?doctor=1",
     "/oncall/leave_safe?doctor=3",
+    "/oncall/leave?doctor=2",
+    "/oncall/leave_safe?doctor=4",
 ]
 
 
@@ -38,7 +43,8 @@ def post(url):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--url", default="http://127.0.0.1:8080", help="record mode's HTTP address")
+    default = os.environ.get("INTERLEAVE_URL", "http://127.0.0.1:8080")
+    parser.add_argument("--url", default=default, help="record mode's HTTP address (default: $INTERLEAVE_URL)")
     args = parser.parse_args()
     for path in PATHS:
         print(post(args.url + path), path)

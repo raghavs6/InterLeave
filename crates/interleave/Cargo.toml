@@ -15,7 +15,8 @@ hyper = { version = "1.13", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "client-legacy"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
+# "process" and "io-std": `interleave run` starts the app and the record command, and reads Enter (D-137).
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "process", "sync", "time", "signal", "fs"] }
 # The gate's lock watcher: a side connection that asks pg_blocking_pids (D-007, D-113).
 # Also the real Rust driver in tests (D-052).
 tokio-postgres = "0.7"

@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use interleave::{AnalyzeArgs, AttackArgs, Cli, Command, ProxyArgs, RecordArgs};
+use interleave::{AnalyzeArgs, AttackArgs, Cli, Command, ProxyArgs, RecordArgs, RunArgs};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -11,16 +11,10 @@ async fn main() -> ExitCode {
         Command::Record(args) => run_record(args).await,
         Command::Analyze(args) => run_analyze(args),
         // Its own exit codes: 1 is a proved race bug, so a tool error is 2 (D-123).
-        Command::Attack(args) => {
-            return match run_attack(args).await {
-                Ok(true) => ExitCode::from(1),
-                Ok(false) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("interleave: {e}");
-                    ExitCode::from(2)
-                }
-            };
-        }
+        Command::Init(args) => interleave::run::init(&args.config).map_err(Into::into),
+        // Its own exit codes, like attack's.
+        Command::Run(args) => return verdict_exit(run_all(args).await),
+        Command::Attack(args) => return verdict_exit(run_attack(args).await),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -32,6 +26,25 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Exit codes for a verdict: 1 is a proved race bug, so a tool error is 2 (D-123).
+fn verdict_exit(result: Result<bool, interleave::session::BoxError>) -> ExitCode {
+    match result {
+        Ok(true) => ExitCode::from(1),
+        Ok(false) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("interleave: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `interleave run`: the whole tool from interleave.yaml (D-136).
+async fn run_all(args: RunArgs) -> Result<bool, interleave::session::BoxError> {
+    let signal = shutdown_signal()?;
+    let report = interleave::run::run(&args.config, signal).await?;
+    print_stdout(&interleave::report_summary(&report))?;
+    Ok(report.races() > 0)
+}
 /// `interleave attack`: one attack session, then the summary on stdout.
 /// `Ok(true)` if a race bug was proved.
 async fn run_attack(args: AttackArgs) -> Result<bool, interleave::session::BoxError> {
