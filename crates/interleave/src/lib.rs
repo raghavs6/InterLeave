@@ -23,6 +23,7 @@ mod gate;
 mod http;
 mod locks;
 mod scenario;
+pub mod session;
 mod snapshot;
 mod startup;
 mod trace;
