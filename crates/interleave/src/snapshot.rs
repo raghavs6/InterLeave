@@ -446,6 +446,9 @@ impl Snapshot {
                                             AND x.rolname NOT LIKE 'pg\\_%'
                                             AND (has_table_privilege(x.oid, c.oid,
                                                      'INSERT, UPDATE, DELETE, TRUNCATE')
+                                                 -- A grant on one column is enough too.
+                                                 OR has_any_column_privilege(x.oid, c.oid,
+                                                     'INSERT, UPDATE')
                                                  OR has_schema_privilege(x.oid, n.oid, 'CREATE')))),
                             to_regclass('{SCHEMA}.restore_sql') IS NOT NULL"
                 ),

@@ -419,5 +419,14 @@ async fn recover_refuses_a_copy_another_role_can_change() {
     app.batch_execute("REVOKE UPDATE ON interleave_snapshot.restore_sql FROM il_untrusted;")
         .await
         .unwrap();
+    // A grant on the one column is enough to change the SQL, too.
+    app.batch_execute("GRANT UPDATE (sql) ON interleave_snapshot.restore_sql TO il_untrusted;")
+        .await
+        .unwrap();
+    let err = Snapshot::recover(&side).await.expect_err("column grant");
+    assert!(err.contains("other roles can change it"), "{err}");
+    app.batch_execute("REVOKE UPDATE (sql) ON interleave_snapshot.restore_sql FROM il_untrusted;")
+        .await
+        .unwrap();
     assert!(Snapshot::recover(&side).await.expect("trusted"));
 }
