@@ -346,3 +346,48 @@ async fn recover_skips_a_copy_that_was_never_finished() {
         "1"
     );
 }
+
+/// Only one run per database: a second claim fails while the first
+/// connection holds it, and works once that connection is gone.
+#[tokio::test]
+async fn a_second_run_on_the_same_database_is_refused() {
+    let db = "interleave_test_claim";
+    fresh(db, "CREATE TABLE t (x int);").await;
+    let first = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    first.claim().await.expect("first claim");
+    let second = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    let err = second.claim().await.expect_err("second claim");
+    assert!(err.contains("another InterLeave run"), "{err}");
+    drop(first);
+    // The lock goes with the session; give the server a moment to see it.
+    let mut ok = false;
+    for _ in 0..50 {
+        if second.claim().await.is_ok() {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ok, "the claim is free once the first run is gone");
+}
+
+/// A restore_sql table that no superuser owns is not run: its SQL would run
+/// with InterLeave's superuser rights.
+#[tokio::test]
+async fn recover_refuses_a_copy_no_superuser_made() {
+    let db = "interleave_test_recover_untrusted";
+    let app = fresh(
+        db,
+        "CREATE TABLE t (x int); INSERT INTO t VALUES (1);\
+         DO $$ BEGIN CREATE ROLE il_untrusted; EXCEPTION WHEN duplicate_object THEN NULL; END $$;\
+         CREATE SCHEMA interleave_snapshot AUTHORIZATION il_untrusted;\
+         CREATE TABLE interleave_snapshot.restore_sql (sql text NOT NULL);\
+         INSERT INTO interleave_snapshot.restore_sql VALUES ('DROP TABLE t');\
+         ALTER TABLE interleave_snapshot.restore_sql OWNER TO il_untrusted;",
+    )
+    .await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    let err = Snapshot::recover(&side).await.expect_err("untrusted");
+    assert!(err.contains("no superuser owns it"), "{err}");
+    assert_eq!(text(&app, "SELECT x::text FROM t").await, "1");
+}

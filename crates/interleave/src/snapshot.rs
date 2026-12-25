@@ -101,6 +101,10 @@ pub(crate) fn hide_password(dsn: &str) -> String {
     format!("{scheme}://{authority}{tail}")
 }
 
+/// The advisory lock key that marks a database as in use by a run
+/// ("ILEAVE" in ASCII).
+const RUN_LOCK: i64 = 0x494c_4541_5645;
+
 /// A side connection to the app's database, as a superuser (D-120). The task
 /// that drives the socket belongs to this value and stops when it is dropped.
 pub struct Db {
@@ -128,6 +132,24 @@ impl Db {
             let _ = connection.await;
         });
         Ok(Db { client, driver })
+    }
+
+    /// Claim the database for this run, for as long as this connection
+    /// lives: a session advisory lock (per database). A second run on the
+    /// same database stops here, before its recovery could undo the first
+    /// run's work or remove the copy it still needs.
+    pub async fn claim(&self) -> Result<(), String> {
+        let got: bool = self
+            .client
+            .query_one("SELECT pg_try_advisory_lock($1)", &[&RUN_LOCK])
+            .await
+            .map_err(|e| format!("cannot claim the database: {}", db_error(&e)))?
+            .get(0);
+        if got {
+            Ok(())
+        } else {
+            Err("another InterLeave run is using this database; wait for it to end".into())
+        }
     }
 
     /// Whether the login is a superuser, which the reset needs (D-120).
@@ -368,14 +390,28 @@ impl Snapshot {
         let found = db
             .client
             .query_one(
-                &format!("SELECT to_regclass('{SCHEMA}.restore_sql') IS NOT NULL"),
+                // Only a copy a superuser made is trusted: its SQL runs with
+                // this login's rights, so a table another role made could
+                // smuggle in any command.
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
+                                    WHERE c.oid = to_regclass('{SCHEMA}.restore_sql')
+                                      AND r.rolsuper),
+                            to_regclass('{SCHEMA}.restore_sql') IS NOT NULL"
+                ),
                 &[],
             )
             .await
-            .map_err(|e| format!("cannot look for a saved copy: {}", db_error(&e)))?
-            .get::<_, bool>(0);
-        if !found {
+            .map_err(|e| format!("cannot look for a saved copy: {}", db_error(&e)))?;
+        let (trusted, exists): (bool, bool) = (found.get(0), found.get(1));
+        if !exists {
             return Ok(false);
+        }
+        if !trusted {
+            return Err(format!(
+                "{SCHEMA}.restore_sql exists but no superuser owns it, so InterLeave will not \
+                 run it. Check it, then run: DROP SCHEMA {SCHEMA}, {PREFIX_SCHEMA} CASCADE"
+            ));
         }
         let row = db
             .client

@@ -215,7 +215,9 @@ pub fn parse_database(url: &str, proxy: SocketAddr) -> Result<Database, String> 
     }
     Ok(Database {
         upstream,
-        direct: format!("postgresql://{rest}"),
+        // The resolved address, not the name: the proxy, the guard and
+        // InterLeave's own login must all reach the same server (D-143).
+        direct: format!("postgresql://{login}{upstream}{tail}"),
         for_app,
     })
 }
@@ -393,6 +395,19 @@ const RESET_TIMEOUT: Duration = Duration::from_secs(10);
 const HOLD_TIMEOUT: Duration = Duration::from_secs(3);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Nothing may answer at the app's address before InterLeave starts the
+/// app: an app left running by a killed run would answer instead of the new
+/// one, and the run would test the wrong process.
+async fn address_free(address: SocketAddr) -> Result<(), String> {
+    match tokio::net::TcpStream::connect(address).await {
+        Ok(_) => Err(format!(
+            "something already answers at app.address {address}, before InterLeave started \
+             your app. Stop it (an app left from an earlier run?) and run again"
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
 /// The recording holds request bodies, login tokens and test data, so a
 /// `.gitignore` of `*` keeps the out folder out of git (D-145). An existing
 /// `.gitignore` is left alone, and so is a folder that is the current one.
@@ -427,6 +442,7 @@ pub async fn run(
         config.confirm_test_database,
     )
     .await?;
+    db.claim().await?;
     if Snapshot::recover(&db).await? {
         eprintln!("interleave: {RECOVERED}");
     }
@@ -530,6 +546,7 @@ pub async fn run(
         // Started once the attack proxy listens; an app that exits while it
         // starts fails the run at once, as in the record step.
         let app_ready = async {
+            address_free(config.app.address).await?;
             let started = app.insert(Process::shell(
                 "app",
                 &config.app.command,
@@ -575,6 +592,7 @@ async fn record_step(
     stop: &Stop,
     saved: &mut Option<Snapshot>,
 ) -> Result<(), String> {
+    address_free(config.app.address).await?;
     let mut app = Process::shell(
         "app",
         &config.app.command,
@@ -862,7 +880,10 @@ mod tests {
         .expect("valid");
         assert_eq!(db.upstream.port(), 5432);
         assert!(db.upstream.ip().is_loopback());
-        assert_eq!(db.direct, "postgresql://u@localhost/db?application_name=x");
+        assert_eq!(
+            db.direct,
+            format!("postgresql://u@{}/db?application_name=x", db.upstream)
+        );
         assert_eq!(
             db.for_app,
             "postgresql+psycopg://u@127.0.0.1:6432/db?application_name=x&sslmode=disable"

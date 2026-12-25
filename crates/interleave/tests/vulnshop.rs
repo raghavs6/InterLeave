@@ -1389,3 +1389,57 @@ out: {out}
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// An app left running by a killed run still answers at app.address: the
+/// new run must stop instead of recording and attacking that old process.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_refuses_when_something_already_answers_at_the_app_address() {
+    let db = "vulnshop_test_run_busy";
+    fresh_db(db).await;
+    let old_app = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let app_addr = old_app.local_addr().expect("addr");
+    let dir = std::env::temp_dir().join(format!("interleave-run-busy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make temp dir");
+    let flag = dir.join("app-started");
+    let pg = upstream();
+    let (proxy_port, recorder_port) = (free_port(), free_port());
+    let text = format!(
+        "version: 1
+database: postgresql://postgres@{pg}/{db}
+app:
+  command: \"touch {flag}; sleep 30\"
+  address: {app_addr}
+proxy: 127.0.0.1:{proxy_port}
+recorder: 127.0.0.1:{recorder_port}
+out: {out}
+",
+        flag = flag.display(),
+        out = dir.display()
+    );
+    let config = dir.join("interleave.yaml");
+    std::fs::write(&config, &text).expect("write the settings");
+    let run = Command::new(env!("CARGO_BIN_EXE_interleave"))
+        .arg("run")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("run stops at once")
+        .expect("run ran");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("already answers at app.address"),
+        "{stderr}"
+    );
+    assert!(!flag.exists(), "the app was started");
+    drop(old_app);
+    std::fs::remove_dir_all(&dir).ok();
+}
