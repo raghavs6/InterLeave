@@ -31,25 +31,21 @@ mod trace;
 mod track;
 mod verdict;
 
-pub use analyze::{
-    Candidate, Candidates, analyze, analyze_files, load_candidates, load_trace, summary,
-};
+// What `main.rs` and the tests use. Everything else stays inside the crate.
+pub use analyze::{Candidates, analyze, analyze_files, summary};
 pub use attack::run as run_attack;
-pub use attack::{AttackConfig, wait_for_app};
-pub use gate::{BackendPid, Gate, HoldPoint, Outcome, Release};
+pub use gate::Gate;
 pub use http::{HttpConfig, Recorded, serve_http};
-pub use locks::Monitor;
-pub use scenario::{Request as ScenarioRequest, Scenario};
-pub use snapshot::{Db, Rows, Snapshot, State};
-pub use trace::{
-    CurrentRequest, Event, TraceReceiver, TraceSender, Written, channel as trace_channel,
-    spawn_writer,
-};
+pub use scenario::Scenario;
+pub use snapshot::{Db, Snapshot};
+pub use trace::{CurrentRequest, Event, Written, channel as trace_channel, spawn_writer};
 pub use track::Run;
-pub use verdict::{Report, Verdict, markdown as report_markdown, summary as report_summary};
+pub use verdict::{Report, summary as report_summary};
 
 use frame::Direction;
+use gate::BackendPid;
 use startup::FirstMessage;
+use trace::TraceSender;
 
 /// Command-line interface for the `interleave` program.
 #[derive(Debug, Parser)]

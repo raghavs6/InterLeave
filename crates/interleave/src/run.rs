@@ -154,11 +154,21 @@ pub fn parse_database(url: &str, proxy: SocketAddr) -> Result<Database, String> 
             "name a TCP host: InterLeave cannot reach a Unix socket",
         ));
     }
-    let upstream = (host, port)
+    let addresses: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|e| bad(&format!("cannot resolve {host}: {e}")))?
-        .next()
-        .ok_or_else(|| bad(&format!("{host} has no address")))?;
+        .collect();
+    // `localhost` can name ::1 and 127.0.0.1, and Postgres may listen on
+    // only one. The app's driver tries each; the proxy needs one, so take
+    // the first that answers.
+    let upstream = match addresses.as_slice() {
+        [] => return Err(bad(&format!("{host} has no address"))),
+        [one] => *one,
+        many => *many
+            .iter()
+            .find(|a| std::net::TcpStream::connect_timeout(a, Duration::from_secs(1)).is_ok())
+            .unwrap_or(&many[0]),
+    };
     let login = user.map(|u| format!("{u}@")).unwrap_or_default();
     let mut for_app = format!("{scheme}://{login}{proxy}{tail}");
     if !tail.contains("sslmode=") {
