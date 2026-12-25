@@ -225,13 +225,8 @@ where
 /// True if the reader has bytes ready now (buffered, or in the socket), or an
 /// error or the end to report. False if a read would wait. It never waits.
 async fn input_ready<R: AsyncBufRead + Unpin>(reader: &mut R) -> bool {
-    std::future::poll_fn(|cx| {
-        Poll::Ready(match Pin::new(&mut *reader).poll_fill_buf(cx) {
-            Poll::Pending => false,
-            Poll::Ready(_) => true,
-        })
-    })
-    .await
+    std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *reader).poll_fill_buf(cx).is_ready()))
+        .await
 }
 
 /// Decode one app message, update the tracker, and return the statement run
