@@ -90,7 +90,12 @@ pub(crate) fn query_key(raw: &str) -> String {
 /// end up in a CI log. Handles `scheme://user:pw@host`, `?password=pw` and
 /// `password=pw`.
 pub(crate) fn hide_password(dsn: &str) -> String {
-    let Some((scheme, rest)) = dsn.split_once("://") else {
+    // The driver reads a URL only when it starts with one of these schemes;
+    // anything else is key=value, even if a value holds "://".
+    let url = ["postgres://", "postgresql://"]
+        .iter()
+        .find_map(|s| dsn.strip_prefix(s).map(|rest| (&s[..s.len() - 3], rest)));
+    let Some((scheme, rest)) = url else {
         // key=value settings allow spaces and quotes around a value; rather
         // than parse that grammar, show none of it when a password is in it.
         return if dsn.contains("password") {
@@ -582,6 +587,8 @@ mod tests {
             hide_password("postgres://u@127.0.0.1/db?sslmode=disable&password=pw"),
             "postgres://u@127.0.0.1/db?sslmode=disable&password=***"
         );
+        // key=value settings whose password holds "://" are not a URL.
+        assert!(!hide_password("host=h password='a://b@c'").contains("a://b"));
         // The driver decodes query keys, so an encoded key is hidden too.
         assert_eq!(
             hide_password("postgres://u@127.0.0.1/db?%70assword=pw"),
