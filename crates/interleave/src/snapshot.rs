@@ -166,8 +166,8 @@ impl Snapshot {
             .await
             .map_err(|e| {
                 format!(
-                    "--db must be a superuser, to reset without firing the app's \
-                     triggers: {}",
+                    "the database login (`database:` in interleave.yaml, or --db) must be a \
+                     superuser, to reset the data without firing the app's triggers: {}",
                     db_error(&e)
                 )
             })?;
