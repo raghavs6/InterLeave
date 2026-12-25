@@ -76,8 +76,15 @@ where
         loop {
             // Nothing more to read right now: send what is buffered before we
             // wait, or both sides could wait on each other forever.
-            if !input_ready(reader).await {
-                writer.flush().await?;
+            match input_ready(reader).await {
+                Ok(true) => {}
+                Ok(false) => writer.flush().await?,
+                // A reset between messages is a clean close (D-057).
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                    writer.flush().await?;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
             }
             // A stream that ends before a new message starts is a clean close.
             // A reset there is one too: the peer left between messages, and only
@@ -212,7 +219,7 @@ where
 {
     let mut left = body;
     while left > 0 {
-        if !input_ready(reader).await {
+        if !input_ready(reader).await? {
             writer.flush().await?;
         }
         let chunk = reader.fill_buf().await?;
@@ -244,7 +251,7 @@ where
 {
     let mut done = 0;
     while done < buf.len() {
-        if !input_ready(reader).await {
+        if !input_ready(reader).await? {
             writer.flush().await?;
         }
         let n = reader.read(&mut buf[done..]).await?;
@@ -256,11 +263,20 @@ where
     Ok(())
 }
 
-/// True if the reader has bytes ready now (buffered, or in the socket), or an
-/// error or the end to report. False if a read would wait. It never waits.
-async fn input_ready<R: AsyncBufRead + Unpin>(reader: &mut R) -> bool {
-    std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *reader).poll_fill_buf(cx).is_ready()))
-        .await
+/// True if the reader has bytes ready now (buffered, or in the socket) or
+/// the end to report; an error to report is returned. False if a read would
+/// wait. It never waits.
+async fn input_ready<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<bool> {
+    // An error seen here is returned, not dropped: a buffered reader hands
+    // an error out only once, and the next read would report a plain end.
+    std::future::poll_fn(|cx| {
+        Poll::Ready(match Pin::new(&mut *reader).poll_fill_buf(cx) {
+            Poll::Ready(Ok(_)) => Ok(true),
+            Poll::Ready(Err(e)) => Err(e),
+            Poll::Pending => Ok(false),
+        })
+    })
+    .await
 }
 
 /// Decode one app message, update the tracker, and return the statement run

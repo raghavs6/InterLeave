@@ -388,6 +388,36 @@ async fn recover_refuses_a_copy_no_superuser_made() {
     .await;
     let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
     let err = Snapshot::recover(&side).await.expect_err("untrusted");
-    assert!(err.contains("no superuser owns it"), "{err}");
+    assert!(err.contains("other roles can change it"), "{err}");
     assert_eq!(text(&app, "SELECT x::text FROM t").await, "1");
+}
+
+/// A copy a superuser made, but that another role was granted the right to
+/// change, is not run either.
+#[tokio::test]
+async fn recover_refuses_a_copy_another_role_can_change() {
+    let db = "interleave_test_recover_granted";
+    let app = fresh(
+        db,
+        "CREATE TABLE t (x int); INSERT INTO t VALUES (1);\
+         DO $$ BEGIN CREATE ROLE il_untrusted; EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
+    )
+    .await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    let _left = Snapshot::take(&side, Duration::from_secs(5))
+        .await
+        .expect("take");
+    app.batch_execute(
+        "GRANT USAGE ON SCHEMA interleave_snapshot TO il_untrusted;\
+         GRANT UPDATE ON interleave_snapshot.restore_sql TO il_untrusted;",
+    )
+    .await
+    .unwrap();
+    let err = Snapshot::recover(&side).await.expect_err("granted");
+    assert!(err.contains("other roles can change it"), "{err}");
+    // A copy nobody else can change is trusted.
+    app.batch_execute("REVOKE UPDATE ON interleave_snapshot.restore_sql FROM il_untrusted;")
+        .await
+        .unwrap();
+    assert!(Snapshot::recover(&side).await.expect("trusted"));
 }

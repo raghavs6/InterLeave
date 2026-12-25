@@ -66,7 +66,9 @@ cargo run -p interleave -- attack --listen 127.0.0.1:6432 --upstream 127.0.0.1:5
 DATABASE_URL=postgresql://postgres@127.0.0.1:6432/vulnshop uvicorn app:app --port 8000
 # attack prints one verdict per candidate, writes report.md and report.json,
 # puts the data back as it found it, and exits 1: /redeem, /buy, /transfer and
-# /oncall/leave are race bugs; the four _safe twins are safe.
+# /oncall/leave are race bugs; /redeem_safe, /buy_safe and /oncall/leave_safe
+# are safe. /transfer_safe is not a candidate at all: it checks and writes in
+# one UPDATE, so there is no read-then-write to attack.
 ```
 
 Two copies of one doctor cannot break the rota, so `/oncall/leave` is a race only because the recording has doctor 2 too: the attack pairs doctor 1 with doctor 2 and finds the write skew (D-139).

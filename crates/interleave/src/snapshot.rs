@@ -67,14 +67,13 @@ ORDER BY schemaname, sequencename";
 /// `password=pw`.
 pub(crate) fn hide_password(dsn: &str) -> String {
     let Some((scheme, rest)) = dsn.split_once("://") else {
-        return dsn
-            .split_whitespace()
-            .map(|kv| match kv.split_once('=') {
-                Some(("password", _)) => "password=***".to_string(),
-                _ => kv.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        // key=value settings allow spaces and quotes around a value; rather
+        // than parse that grammar, show none of it when a password is in it.
+        return if dsn.contains("password") {
+            "(connection settings with a password, not shown)".to_string()
+        } else {
+            dsn.to_string()
+        };
     };
     let end = rest.find(['/', '?']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
@@ -320,7 +319,12 @@ impl Snapshot {
                 unstable: r.get(6),
             })
             .collect();
-        let mut save = format!("DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};");
+        // No other role may read or change the saved copy: it holds the
+        // test data, and its restore SQL runs as a superuser (D-148).
+        let mut save = format!(
+            "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}; \
+             REVOKE ALL ON SCHEMA {schema} FROM PUBLIC;"
+        );
         let mut restore = format!(
             "SET LOCAL session_replication_role = replica; SET LOCAL lock_timeout = {};",
             lock_timeout.as_millis().max(1)
@@ -394,9 +398,21 @@ impl Snapshot {
                 // this login's rights, so a table another role made could
                 // smuggle in any command.
                 &format!(
-                    "SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
+                    "SELECT EXISTS (SELECT 1 FROM pg_class c
+                                    JOIN pg_roles r ON r.oid = c.relowner
+                                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                                    JOIN pg_roles o ON o.oid = n.nspowner
                                     WHERE c.oid = to_regclass('{SCHEMA}.restore_sql')
-                                      AND r.rolsuper),
+                                      AND r.rolsuper AND o.rolsuper
+                                      AND NOT EXISTS (
+                                          SELECT 1 FROM pg_roles x
+                                          WHERE NOT x.rolsuper
+                                            -- Built-in roles such as pg_write_all_data
+                                            -- can write every table by design.
+                                            AND x.rolname NOT LIKE 'pg\\_%'
+                                            AND (has_table_privilege(x.oid, c.oid,
+                                                     'INSERT, UPDATE, DELETE, TRUNCATE')
+                                                 OR has_schema_privilege(x.oid, n.oid, 'CREATE')))),
                             to_regclass('{SCHEMA}.restore_sql') IS NOT NULL"
                 ),
                 &[],
@@ -409,8 +425,8 @@ impl Snapshot {
         }
         if !trusted {
             return Err(format!(
-                "{SCHEMA}.restore_sql exists but no superuser owns it, so InterLeave will not \
-                 run it. Check it, then run: DROP SCHEMA {SCHEMA}, {PREFIX_SCHEMA} CASCADE"
+                "{SCHEMA}.restore_sql exists, but it is not owned only by superusers or other \
+                 roles can change it, so InterLeave will not run it. Check it, then run: DROP SCHEMA {SCHEMA}, {PREFIX_SCHEMA} CASCADE"
             ));
         }
         let row = db
@@ -543,8 +559,8 @@ mod tests {
             "postgres://u@127.0.0.1/db?sslmode=disable&password=***"
         );
         assert_eq!(
-            hide_password("host=h user=u password=secret dbname=d"),
-            "host=h user=u password=*** dbname=d"
+            hide_password("host=h user=u password = 'se cret' dbname=d"),
+            "(connection settings with a password, not shown)"
         );
     }
 }

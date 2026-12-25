@@ -65,7 +65,7 @@ interleave run
 
 InterLeave starts your app, records the requests, finds the suspects, and attacks each one. It prints one line per suspect and ends with one plain sentence, such as `RESULT: InterLeave found 1 race bug. When two of these requests run at the same time, the app saves a wrong result: POST /redeem`. It writes `interleave-out/report.md`, and puts your data back the way it found it. The exit code is 1 if it proved a race bug, 0 if not, and 2 if something went wrong, so `interleave run` works as a CI step.
 
-A complete example is in [examples/vulnshop](examples/vulnshop): `interleave run` there finds all 4 planted bugs and calls all 4 fixed twins safe.
+A complete example is in [examples/vulnshop](examples/vulnshop): `interleave run` there finds all 4 planted bugs, calls 3 fixed twins safe, and does not even list the fourth (it has no read-then-write).
 
 ## Safety
 

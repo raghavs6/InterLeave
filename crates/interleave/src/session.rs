@@ -189,10 +189,15 @@ pub async fn attack(
         reset_timeout: args.reset_timeout,
     };
     // Snapshot after the app is up: an app may write at start (migrations, seeds).
+    // The guard, the claim and any recovery come first, before the app is
+    // waited for: a recovery after the app is up would undo what it wrote
+    // at start.
     let setup = async {
-        app_ready.await?;
         match start {
-            Some(_) => Ok(None),
+            Some(_) => {
+                app_ready.await?;
+                Ok(None)
+            }
             None => {
                 let db = Db::connect(&args.db).await?;
                 crate::safety::check(&db, &args.db, args.upstream, args.confirm_test_database)
@@ -201,6 +206,7 @@ pub async fn attack(
                 if Snapshot::recover(&db).await? {
                     eprintln!("interleave: {}", crate::run::RECOVERED);
                 }
+                app_ready.await?;
                 let snapshot = Snapshot::take(&db, args.reset_timeout).await?;
                 Ok::<_, String>(Some((db, snapshot)))
             }

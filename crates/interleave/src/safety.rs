@@ -18,6 +18,11 @@ const MAX_ROWS: f64 = 100_000.0;
 /// This computer, a private network (10/8, 172.16/12, 192.168/16, IPv6
 /// unique local), or a link-local address. Docker networks are private.
 fn is_local(ip: IpAddr) -> bool {
+    // `::ffff:127.0.0.1` is 127.0.0.1.
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    };
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => {
@@ -126,7 +131,13 @@ mod tests {
         ] {
             assert!(is_local(ok.parse().unwrap()), "{ok}");
         }
-        for bad in ["52.1.2.3", "8.8.8.8", "172.32.0.1", "2600::1"] {
+        for bad in [
+            "52.1.2.3",
+            "8.8.8.8",
+            "172.32.0.1",
+            "2600::1",
+            "::ffff:8.8.8.8",
+        ] {
             assert!(!is_local(bad.parse().unwrap()), "{bad}");
         }
     }
