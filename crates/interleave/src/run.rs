@@ -25,7 +25,7 @@ use tokio::sync::watch;
 use crate::analyze;
 use crate::scenario::Scenario;
 use crate::session::{self, BoxError};
-use crate::snapshot::{Db, Snapshot, hide_password};
+use crate::snapshot::{Db, Snapshot, hide_password, query_key};
 use crate::verdict::Report;
 use crate::{AttackArgs, ProxyArgs, RecordArgs};
 
@@ -171,7 +171,8 @@ pub fn parse_database(url: &str, proxy: SocketAddr) -> Result<Database, String> 
     let options = tail.split_once('?').map(|(_, q)| q).unwrap_or("");
     if options
         .split('&')
-        .any(|kv| matches!(kv.split('=').next(), Some("host" | "hostaddr" | "port")))
+        .map(|kv| query_key(kv.split('=').next().unwrap_or_default()))
+        .any(|k| matches!(k.as_str(), "host" | "hostaddr" | "port"))
     {
         return Err(bad(
             "put the host and port in the URL itself, not in ?host=, ?hostaddr= or ?port=",
@@ -927,6 +928,10 @@ mod tests {
             ("postgres:///db", "TCP host"),
             ("postgres:///db?host=/tmp", "?host="),
             ("postgres://u@127.0.0.1/db?hostaddr=52.1.2.3", "?hostaddr="),
+            (
+                "postgres://u@127.0.0.1/db?%68ostaddr=10.0.0.5",
+                "?hostaddr=",
+            ),
         ] {
             let err = parse_database(url, proxy()).unwrap_err();
             assert!(err.contains(why), "{url}: {err}");
@@ -982,19 +987,19 @@ mod tests {
         let config = Config::load(&path).expect("the template loads as it is");
         assert_eq!(config.app.command, "npm start");
         assert!(!written.is_empty());
-        // The second time it checks the file and changes nothing. Port 1 has
-        // no Postgres, so there is something to fix whatever $DATABASE_URL is.
+        // The second time it checks the file and changes nothing. A port
+        // that is not a number always needs fixing, whatever $DATABASE_URL is.
         let fixture: String = written
             .lines()
             .map(|line| {
                 if line.starts_with("database:") {
-                    "database: postgres://postgres@127.0.0.1:1/nope\n".to_string()
+                    "database: postgres://postgres@127.0.0.1:invalid/nope\n".to_string()
                 } else {
                     format!("{line}\n")
                 }
             })
             .collect();
-        assert!(fixture.contains("127.0.0.1:1/nope"));
+        assert!(fixture.contains("127.0.0.1:invalid/nope"));
         std::fs::write(&path, &fixture).unwrap();
         let err = init(&path).await.unwrap_err();
         assert!(err.contains("to fix"), "{err}");

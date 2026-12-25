@@ -62,6 +62,30 @@ WHERE schemaname NOT IN ('information_schema', 'interleave_snapshot', 'interleav
   AND schemaname NOT LIKE 'pg\\_%'
 ORDER BY schemaname, sequencename";
 
+/// A URL query key with `%XX` escapes decoded, as the driver reads it, so
+/// `%70assword` is `password`. A bad escape is kept as it is.
+pub(crate) fn query_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(h), Some(l)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// `dsn` with its password replaced by `***`, for error messages that may
 /// end up in a CI log. Handles `scheme://user:pw@host`, `?password=pw` and
 /// `password=pw`.
@@ -89,7 +113,7 @@ pub(crate) fn hide_password(dsn: &str) -> String {
             let query: Vec<String> = query
                 .split('&')
                 .map(|kv| match kv.split_once('=') {
-                    Some(("password", _)) => "password=***".to_string(),
+                    Some((k, _)) if query_key(k) == "password" => format!("{k}=***"),
                     _ => kv.to_string(),
                 })
                 .collect();
@@ -557,6 +581,11 @@ mod tests {
         assert_eq!(
             hide_password("postgres://u@127.0.0.1/db?sslmode=disable&password=pw"),
             "postgres://u@127.0.0.1/db?sslmode=disable&password=***"
+        );
+        // The driver decodes query keys, so an encoded key is hidden too.
+        assert_eq!(
+            hide_password("postgres://u@127.0.0.1/db?%70assword=pw"),
+            "postgres://u@127.0.0.1/db?%70assword=***"
         );
         assert_eq!(
             hide_password("host=h user=u password = 'se cret' dbname=d"),
