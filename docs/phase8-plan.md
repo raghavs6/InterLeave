@@ -24,6 +24,12 @@ The teaching brief and its diagrams are in the project files (`phase8/`).
 | E: first minute | D-138: `interleave init` writes a commented settings file |
 | F: pairs | D-139: no hand pair needed when the recording has a sibling |
 | G: install | D-140: release binaries for Linux and macOS on a `v*` tag |
+| H: verdict | D-141: a race needs good serial answers and a held copy (found on Medusa) |
+| I: state | D-142: replay the requests recorded before a candidate (found on Conduit) |
+| J: safety | D-143: refuse a database that is remote or big unless `confirm_test_database: true` |
+| K: safety | D-144: the saved copy stores its restore SQL; the next run undoes a killed run |
+| L: safety | D-145: `${NAME}` in `database`, `.gitignore` in the out folder, test-keys warning, no password in errors |
+| M: first minute | D-146: `interleave init` on an existing file checks it; a plain `RESULT:` sentence |
 
 ## Data shapes
 
@@ -56,6 +62,8 @@ Files in `out/`: `trace.jsonl`, `scenario.yaml` (with the invariants copied in),
 3. `interleave run` and `interleave init` (`run.rs`), vulnshop's `interleave.yaml` (D-135..D-138).
 4. Automatic sibling pairs (D-139).
 5. README quick start, release workflow (D-140).
+6. Real apps as a new user: Medusa (D-141), Conduit (D-142).
+7. Safety and the plain flow (D-143..D-146).
 
 ## How it was checked
 
@@ -63,3 +71,5 @@ Files in `out/`: `trace.jsonl`, `scenario.yaml` (with the invariants copied in),
 - Unit tests: URL handling, settings defaults and typos, `init`, routes and siblings, the output buffer.
 - By hand: Ctrl-C during the record command (exit 2, data back, nothing left running); an app that fails to start (exit 2 with the log path); an app that bypasses the proxy (exit 2 with a hint); big values, COPY and pipelines through the buffered proxy.
 - Benchmark: 5 runs per configuration (D-134).
+- `run_reports_an_app_that_crashes_on_its_second_start_at_once`, `run_replays_the_earlier_requests_a_candidate_depends_on`, `run_refuses_a_database_that_does_not_look_like_a_test_copy`, `recover_puts_back_the_data_a_killed_run_left_changed`: each failed (or could not exist) before its fix.
+- Conduit (Prisma, settings written by `init`): 3 candidates, all attacked, all safe, exit 0, about 6 s.
