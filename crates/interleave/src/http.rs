@@ -229,6 +229,7 @@ async fn handle(
         body: String::new(),
         body_hex: false,
         status: 0,
+        pair_with: None,
     };
     entry.set_body(&body);
     let request = Request::from_parts(parts, Full::new(body));

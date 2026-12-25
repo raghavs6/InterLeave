@@ -693,6 +693,7 @@ mod tests {
             body: String::new(),
             body_hex: false,
             status: 200,
+            pair_with: None,
         }
     }
 
