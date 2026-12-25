@@ -38,7 +38,7 @@ Fill in four things:
 
 ```yaml
 version: 1
-database: postgres://postgres:secret@127.0.0.1:5432/shop_test   # a superuser login to the TEST database
+database: postgres://postgres:${PGPASSWORD}@127.0.0.1:5432/shop_test   # a superuser login to the TEST database
 app:
   command: npm start             # InterLeave starts your app, with DATABASE_URL pointed at its proxy
   address: 127.0.0.1:3000        # where your app listens
@@ -47,15 +47,34 @@ invariants:                      # optional: SQL that must stay true
   - SELECT count(*) <= 1 FROM redemptions WHERE code = 'SAVE10'
 ```
 
-**3. Run.**
+`${NAME}` is read from the environment, so the password can stay out of the file.
+
+**3. Check.** Run `interleave init` again. It changes nothing; it checks each setting and says in plain words what to fix:
+
+```text
+  ok  logged in to the database at 127.0.0.1:5432
+  ok  it looks like a test database
+  FIX the app command "npm" is not found; run `interleave` in your app's folder, or fix app.command
+```
+
+**4. Run.**
 
 ```sh
 interleave run
 ```
 
-InterLeave starts your app, records the requests, finds the suspects, and attacks each one. It prints one line per suspect, writes `interleave-out/report.md`, and puts your data back the way it found it. The exit code is 1 if it proved a race bug, 0 if not, and 2 if something went wrong, so `interleave run` works as a CI step.
+InterLeave starts your app, records the requests, finds the suspects, and attacks each one. It prints one line per suspect and ends with one plain sentence, such as `RESULT: InterLeave found 1 race bug. When two of these requests run at the same time, the app saves a wrong result: POST /redeem`. It writes `interleave-out/report.md`, and puts your data back the way it found it. The exit code is 1 if it proved a race bug, 0 if not, and 2 if something went wrong, so `interleave run` works as a CI step.
 
 A complete example is in [examples/vulnshop](examples/vulnshop): `interleave run` there finds all 4 planted bugs and calls all 4 fixed twins safe.
+
+## Safety
+
+InterLeave changes your data on purpose, many times. These guards keep that away from data you care about:
+
+- **Test databases only.** Before it changes anything, InterLeave checks that the database is on this computer or a private network (Docker counts), is under 1 GB, and has no table over 100,000 rows. If not, it stops and says why. For a throwaway test copy that fails a check, add `confirm_test_database: true`. Never point it at production.
+- **Your data comes back.** It saves the data before the first change and puts it back at the end, also after Ctrl-C. If the run is killed hard (`kill -9`, a power cut), the next run finds the saved copy and puts the data back first.
+- **Use test keys.** Recorded requests are replayed many times. If your app sends email, SMS or payments, start it with test or sandbox keys, never live ones.
+- **Secrets stay out of git.** The out folder holds request bodies and login tokens, so InterLeave puts a `.gitignore` in it. Use `${NAME}` in `database:` for the password.
 
 ## Architecture
 
