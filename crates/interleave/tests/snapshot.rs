@@ -502,3 +502,20 @@ async fn a_failed_put_back_leaves_the_sequences_alone() {
     assert!(Snapshot::recover(&side).await.expect("recover"));
     assert_eq!(text(&app, "SELECT x::text FROM t ORDER BY x").await, "1");
 }
+
+#[tokio::test]
+async fn size_counts_a_user_schema_that_only_looks_like_the_copy() {
+    let db = "interleave_test_size_names";
+    let _app = fresh(
+        db,
+        "CREATE TABLE small (x int); INSERT INTO small VALUES (1);\
+         CREATE SCHEMA interleave_snapshot_archive;\
+         CREATE TABLE interleave_snapshot_archive.big AS SELECT g FROM generate_series(1, 500) g;\
+         ANALYZE;",
+    )
+    .await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    let (_, rows, table) = side.size().await.expect("size");
+    assert_eq!(table, "big");
+    assert!(rows >= 500.0, "{rows}");
+}

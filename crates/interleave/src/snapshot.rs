@@ -109,15 +109,19 @@ pub(crate) fn hide_password(dsn: &str) -> String {
             dsn.to_string()
         };
     };
-    let end = rest.find(['/', '?']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(end);
-    let authority = match authority.rsplit_once('@') {
-        Some((login, host)) => match login.split_once(':') {
-            Some((user, _)) => format!("{user}:***@{host}"),
-            None => authority.to_string(),
+    // The login ends at the last `@`, so a raw `/` or `?` in the password
+    // stays inside it. An `@` later in the URL hides a little too much,
+    // which is the safe side.
+    let (login, rest) = match rest.rsplit_once('@') {
+        Some((login, rest)) => match login.split_once(':') {
+            Some((user, _)) => (format!("{user}:***@"), rest),
+            None => (format!("{login}@"), rest),
         },
-        None => authority.to_string(),
+        None => (String::new(), rest),
     };
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (host, tail) = rest.split_at(end);
+    let authority = format!("{login}{host}");
     let tail = match tail.split_once('?') {
         Some((path, query)) => {
             let query: Vec<String> = query
@@ -217,20 +221,20 @@ impl Db {
                                       FROM pg_class c
                                       JOIN pg_namespace n ON n.oid = c.relnamespace
                                       WHERE c.relkind IN ('r', 'p', 'm')
-                                        AND n.nspname LIKE 'interleave\\_snapshot%'), 0),
+                                        AND n.nspname IN ('interleave_snapshot', 'interleave_snapshot_prefix')), 0),
                         coalesce((SELECT greatest(c.reltuples, 0)::float8 FROM pg_class c
                                   JOIN pg_namespace n ON n.oid = c.relnamespace
                                   WHERE c.relkind IN ('r', 'p')
                                     AND n.nspname NOT IN ('information_schema', 'pg_catalog')
                                     AND n.nspname NOT LIKE 'pg\\_%'
-                                    AND n.nspname NOT LIKE 'interleave\\_snapshot%'
+                                    AND n.nspname NOT IN ('interleave_snapshot', 'interleave_snapshot_prefix')
                                   ORDER BY c.reltuples DESC LIMIT 1), 0),
                         coalesce((SELECT c.relname::text FROM pg_class c
                                   JOIN pg_namespace n ON n.oid = c.relnamespace
                                   WHERE c.relkind IN ('r', 'p')
                                     AND n.nspname NOT IN ('information_schema', 'pg_catalog')
                                     AND n.nspname NOT LIKE 'pg\\_%'
-                                    AND n.nspname NOT LIKE 'interleave\\_snapshot%'
+                                    AND n.nspname NOT IN ('interleave_snapshot', 'interleave_snapshot_prefix')
                                   ORDER BY c.reltuples DESC LIMIT 1), '')",
                 &[],
             )
@@ -392,16 +396,19 @@ impl Snapshot {
                 t.name
             );
         }
+        db.client
+            .simple_query(&save)
+            .await
+            .map_err(|e| format!("cannot save the start data: {}", db_error(&e)))?;
+        // Read the sequences after the copy: the app may insert meanwhile,
+        // and a sequence read first could be behind a copied row. Read
+        // after, it is at or past every copied value (a gap is harmless).
         let sequences = db
             .client
             .query(SEQUENCES, &[])
             .await
             .map_err(|e| format!("cannot list the sequences: {}", db_error(&e)))?;
         let sequences: String = sequences.iter().map(|r| r.get::<_, String>(0)).collect();
-        db.client
-            .simple_query(&save)
-            .await
-            .map_err(|e| format!("cannot save the start data: {}", db_error(&e)))?;
         // Keep the restore next to the copy, so a run that dies (kill -9,
         // power loss) can be undone by the next one (D-144).
         if schema == SCHEMA {
@@ -638,6 +645,15 @@ mod tests {
         assert_eq!(
             hide_password("postgresql+psycopg://u:pw@127.0.0.1:invalid/db"),
             "postgresql+psycopg://u:***@127.0.0.1:invalid/db"
+        );
+        // A raw `/` or `?` in the password is hidden too.
+        assert_eq!(
+            hide_password("postgres://u:demo?secret@127.0.0.1:invalid/db"),
+            "postgres://u:***@127.0.0.1:invalid/db"
+        );
+        assert_eq!(
+            hide_password("postgres://u:pa/ss@host/db"),
+            "postgres://u:***@host/db"
         );
         // key=value settings whose password holds "://" are not a URL.
         assert!(!hide_password("host=h password='a://b@c'").contains("a://b"));
