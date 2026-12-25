@@ -18,7 +18,7 @@ Backend developers whose apps handle money, stock, credits or quotas (Django, Ra
 
 ## Scope of v1
 
-**In:** Postgres only, through the wire protocol (simple and extended query). Bugs between two requests that read, then write, the same data. Test databases only, reset before each run. `interleave init`, `record`, `capture`, `analyze`, `attack`; Markdown and JSON reports; exit code 1 on a bug. One Docker image for the app's compose file. One login reused across requests. Endpoints ranked by risk. Hand-written YAML scenarios as the fallback.
+**In:** Postgres only, through the wire protocol (simple and extended query). Bugs between two requests that read, then write, the same data. Test databases only, reset before each run. `interleave init`, `run`, `record`, `analyze`, `attack`; Markdown and JSON reports; exit code 1 on a bug. Release binaries for Linux and macOS. One login reused across requests. Endpoints ranked by risk. Hand-written YAML scenarios as the fallback.
 
 **Out:** production databases (never), TLS between app and proxy, OpenAPI import, other databases, bugs in caches or queues or across three or more requests, a control API, an HTML dashboard, changes to app code or ORM plugins.
 
@@ -32,7 +32,7 @@ driver ──HTTP──> [record: HTTP proxy] ──> your app ──SQL, :6432�
 trace.jsonl ──> analyzer ──> candidates.json ──> gate rules ──> verdict (reset, A;B twice, gated run) ──> report, exit code
 ```
 
-One run: **capture** each request alone and tag its SQL; **analyze** each request for a read of a table and a later write of the same table (row locks and isolation levels are labels; only the attack decides); **attack** with two copies of a request, holding the first copy before its write until the second copy reaches the same write (both reads are then done); **release** A (at once if B waits on A's lock, seen through `pg_blocking_pids`); **check** by comparing the gated result with the serial result and the invariants. A and B are copies of one request, so A;B and B;A are the same run; a second serial run finds the columns that change on their own, like timestamps, so the compare ignores them (D-121, D-122). The scenario can name B by hand (`pair_with`), for apps that lock one request and for write skew; then A;B and B;A each run twice, and the gated run must match neither (D-131, D-132). The gate finds the write by its pg_query fingerprint, because ORMs put values in the SQL text (D-130). Race candidates of one request pair are one finding (D-133).
+One run: **capture** each request alone and tag its SQL; **analyze** each request for a read of a table and a later write of the same table (row locks and isolation levels are labels; only the attack decides); **attack** with two copies of a request, holding the first copy before its write until the second copy reaches the same write (both reads are then done); **release** A (at once if B waits on A's lock, seen through `pg_blocking_pids`); **check** by comparing the gated result with the serial result and the invariants. A and B are copies of one request, so A;B and B;A are the same run; a second serial run finds the columns that change on their own, like timestamps, so the compare ignores them (D-121, D-122). If two copies are not a race, the attack also pairs A with a recorded request of the same route and other values (D-139), and the scenario can name B by hand (`pair_with`), for apps that lock one request and for write skew; then A;B and B;A each run twice, and the gated run must match neither (D-131, D-132). The gate finds the write by its pg_query fingerprint, because ORMs put values in the SQL text (D-130). Race candidates of one request pair are one finding (D-133). `interleave run` does every step from one settings file, `interleave.yaml`, and starts the app itself (D-135, D-136).
 
 Stack: Rust (Tokio, hand-written protocol decoding, `pg_query`, `tokio-postgres`, `hyper`, `clap`, `serde`). Python FastAPI only for the example app.
 
@@ -45,8 +45,8 @@ Stack: Rust (Tokio, hand-written protocol decoding, `pg_query`, `tokio-postgres`
 5. Gate: `interleave attack` sends two copies of each candidate; the gate holds the first before its write; release when the second copy reaches the write, on a lock wait, or on a timeout (D-111). **Done.**
 6. Verdict and report: InterLeave saves the start data and resets it in place (D-120), runs two serial runs and one gated run, compares, writes `report.md` and `report.json`, and exits 1 on a race bug (D-121..D-125). **Done.**
 7. Real-app fixes, from the Medusa trial (D-128): the gate matches by fingerprint, the scenario names pairs, pairs run both serial orders, one finding per pair (D-130..D-133). **Done.**
-8. Finer analyzer, only if false candidates show up on real apps: columns and keys (D-102).
-9. Setup helpers: `init`, Docker service, login reuse, risk ranking.
+8. Easy to use (D-134..D-140): `interleave init` and `interleave run` (one settings file, `interleave.yaml`; InterLeave starts the app, records, analyzes, attacks, and puts the data back), automatic pairing of two requests of one route, buffered proxy output, release binaries. **Done.**
+9. Next helpers: login reuse, risk ranking; finer analyzer (columns and keys, D-102), only if false candidates show up on real apps.
 10. Benchmarks and corpus: proxy overhead with pgbench; gated versus 200 ungated runs.
 11. Real apps: Medusa (the known promo code race, CVE-2025-69871, is proved), then Saleor or Lago; report confirmed bugs.
 

@@ -18,9 +18,50 @@ If your code is safe (for example it uses `SELECT ... FOR UPDATE`), request B wa
 
 **Use a test database only. Never point InterLeave at production.**
 
+## Quick start
+
+You need your app, a Postgres **test** database, and a way to send your app some requests (API tests, a script, or curl).
+
+**1. Install.** Download a binary from the [releases](https://github.com/raghavs6/interleave/releases) page, or build it (needs Rust, a C compiler and libclang):
+
+```sh
+cargo install --locked --git https://github.com/raghavs6/interleave interleave
+```
+
+**2. Describe your app.** In your app's folder:
+
+```sh
+interleave init        # writes interleave.yaml, with comments
+```
+
+Fill in four things:
+
+```yaml
+version: 1
+database: postgres://postgres:secret@127.0.0.1:5432/shop_test   # a superuser login to the TEST database
+app:
+  command: npm start             # InterLeave starts your app, with DATABASE_URL pointed at its proxy
+  address: 127.0.0.1:3000        # where your app listens
+record: npm run api-tests -- --base-url $INTERLEAVE_URL   # sends the requests to check
+invariants:                      # optional: SQL that must stay true
+  - SELECT count(*) <= 1 FROM redemptions WHERE code = 'SAVE10'
+```
+
+**3. Run.**
+
+```sh
+interleave run
+```
+
+InterLeave starts your app, records the requests, finds the suspects, and attacks each one. It prints one line per suspect, writes `interleave-out/report.md`, and puts your data back the way it found it. The exit code is 1 if it proved a race bug, 0 if not, and 2 if something went wrong, so `interleave run` works as a CI step.
+
+A complete example is in [examples/vulnshop](examples/vulnshop): `interleave run` there finds all 4 planted bugs and calls all 4 fixed twins safe.
+
 ## Architecture
 
 ![InterLeave architecture: the app talks to Postgres through the InterLeave proxy, which runs three steps: record, analyze, attack](docs/images/architecture.svg)
+
+`interleave run` does all four steps. Each step is also its own command (`record`, `analyze`, `attack`), for when you want to look at or edit the files in between.
 
 1. **record**: InterLeave sits in front of your app and your database. It lets your requests through one at a time and tags each SQL statement with the request that sent it.
 2. **analyze**: It finds each request that reads a table and later writes the same table. These are the suspects.
@@ -29,7 +70,9 @@ If your code is safe (for example it uses `SELECT ... FOR UPDATE`), request B wa
 
 ## Pairing two different requests
 
-Two copies of one request cannot find every bug. Some apps lock the request itself (Medusa locks a cart while it checks out), and some bugs need two different rows (two doctors who both leave the on-call rota). Then name the pair by hand in `scenario.yaml`: record both requests, and add `pair_with` to one of them.
+Two copies of one request cannot find every bug. Some apps lock the request itself (Medusa locks a cart while it checks out), and some bugs need two different rows (two doctors who both leave the on-call rota). So record both requests: if two copies are not a race, InterLeave also pairs the request with another recorded request of the same route (same method and path, other ids or values), such as `/oncall/leave?doctor=1` with `/oncall/leave?doctor=2`.
+
+You can also name the pair by hand in `scenario.yaml` (with `interleave attack`): add `pair_with` to one of the two requests.
 
 ```yaml
 - id: 3

@@ -15,6 +15,16 @@ DATABASE_URL=postgresql://postgres@127.0.0.1:6432/vulnshop uvicorn app:app --por
 curl localhost:8000/health    # {"ok":true}; trace.jsonl shows BEGIN, SELECT 1, COMMIT
 ```
 
+## The short way: `interleave run`
+
+```sh
+pip install -r requirements.txt
+python reset.py --template        # build the vulnshop database (needs Postgres on 127.0.0.1:5432)
+interleave run                    # reads interleave.yaml in this folder
+```
+
+InterLeave starts the app, records the requests that `record_demo.py` sends, and attacks each suspect. It finds `/redeem`, `/buy`, `/transfer` and `/oncall/leave` (write skew, from doctors 1 and 2 together), calls every safe twin safe, and exits 1. The files are in `interleave-out/`. The sections below do the same steps by hand.
+
 ## Endpoints
 
 | Bug kind | Racy | Safe twin (the fix) |
@@ -58,4 +68,4 @@ DATABASE_URL=postgresql://postgres@127.0.0.1:6432/vulnshop uvicorn app:app --por
 # puts the data back as it found it, and exits 1: /redeem, /buy and /transfer are race bugs.
 ```
 
-`/oncall/leave` shows `safe`: two copies of one doctor cannot break the rota. Write skew needs two different doctors (D-118).
+`/oncall/leave` shows `safe` here, because the README's recording above has only doctor 1, and two copies of one doctor cannot break the rota. Record doctor 2 too (`record_demo.py` does), and the attack pairs them and finds the write skew (D-139).
