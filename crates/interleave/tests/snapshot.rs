@@ -11,6 +11,10 @@ use tokio_postgres::{Client, NoTls};
 
 const PG_ENV: &str = "INTERLEAVE_TEST_PG";
 
+/// Roles belong to the whole server, so a test that changes one could make
+/// another test's recover refuse its copy. Tests that call recover take turns.
+static ROLES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn upstream() -> SocketAddr {
     let value = std::env::var(PG_ENV)
         .unwrap_or_else(|_| panic!("{PG_ENV} is not set; see the top of tests/passthrough.rs"));
@@ -293,6 +297,7 @@ async fn invariants_are_true_only_for_true() {
 /// finds it, puts the start data back and removes the copy (D-144).
 #[tokio::test]
 async fn recover_puts_back_the_data_a_killed_run_left_changed() {
+    let _roles = ROLES.lock().await;
     let db = "interleave_test_recover";
     let app = fresh(db, "CREATE TABLE t (x int); INSERT INTO t VALUES (1);").await;
     {
@@ -326,6 +331,7 @@ async fn recover_puts_back_the_data_a_killed_run_left_changed() {
 /// Nothing was changed yet, so recover does nothing and the next save works.
 #[tokio::test]
 async fn recover_skips_a_copy_that_was_never_finished() {
+    let _roles = ROLES.lock().await;
     let db = "interleave_test_recover_half";
     let app = fresh(
         db,
@@ -375,6 +381,7 @@ async fn a_second_run_on_the_same_database_is_refused() {
 /// with InterLeave's superuser rights.
 #[tokio::test]
 async fn recover_refuses_a_copy_no_superuser_made() {
+    let _roles = ROLES.lock().await;
     let db = "interleave_test_recover_untrusted";
     let app = fresh(
         db,
@@ -396,6 +403,7 @@ async fn recover_refuses_a_copy_no_superuser_made() {
 /// change, is not run either.
 #[tokio::test]
 async fn recover_refuses_a_copy_another_role_can_change() {
+    let _roles = ROLES.lock().await;
     let db = "interleave_test_recover_granted";
     let app = fresh(
         db,
@@ -437,11 +445,26 @@ async fn recover_refuses_a_copy_another_role_can_change() {
     app.batch_execute("REVOKE UPDATE ON interleave_snapshot.t0 FROM il_untrusted;")
         .await
         .unwrap();
+    // A role that can SET ROLE to pg_write_all_data can write it too, even
+    // without inheriting its rights.
+    app.batch_execute(
+        "ALTER ROLE il_untrusted NOINHERIT; GRANT pg_write_all_data TO il_untrusted;",
+    )
+    .await
+    .unwrap();
+    let err = Snapshot::recover(&side).await.expect_err("predefined role");
+    assert!(err.contains("other roles can change it"), "{err}");
+    app.batch_execute(
+        "REVOKE pg_write_all_data FROM il_untrusted; ALTER ROLE il_untrusted INHERIT;",
+    )
+    .await
+    .unwrap();
     assert!(Snapshot::recover(&side).await.expect("trusted"));
 }
 
 #[tokio::test]
 async fn a_failed_put_back_leaves_the_sequences_alone() {
+    let _roles = ROLES.lock().await;
     let db = "interleave_test_put_back_locked";
     let app = fresh(
         db,

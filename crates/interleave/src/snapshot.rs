@@ -465,7 +465,11 @@ impl Snapshot {
                                           SELECT 1 FROM pg_roles x
                                           WHERE NOT x.rolsuper
                                             AND x.rolname NOT LIKE 'pg\\_%'
-                                            AND has_schema_privilege(x.oid, n.oid, 'CREATE'))),
+                                            AND (has_schema_privilege(x.oid, n.oid, 'CREATE')
+                                                 -- SET ROLE pg_write_all_data works even
+                                                 -- for a member that does not inherit it.
+                                                 OR pg_has_role(x.oid, 'pg_write_all_data',
+                                                                'MEMBER')))),
                             to_regclass('{SCHEMA}.restore_sql') IS NOT NULL"
                 ),
                 &[],
