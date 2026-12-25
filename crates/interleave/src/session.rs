@@ -195,6 +195,10 @@ pub async fn attack(
             Some(_) => Ok(None),
             None => {
                 let db = Db::connect(&args.db).await?;
+                crate::safety::check(&db, args.upstream, args.confirm_test_database).await?;
+                if Snapshot::recover(&db).await? {
+                    eprintln!("interleave: {}", crate::run::RECOVERED);
+                }
                 let snapshot = Snapshot::take(&db, args.reset_timeout).await?;
                 Ok::<_, String>(Some((db, snapshot)))
             }

@@ -288,3 +288,36 @@ async fn invariants_are_true_only_for_true() {
         "{got:?}"
     );
 }
+
+/// A run that was killed hard leaves the saved copy behind. The next run
+/// finds it, puts the start data back and removes the copy (D-144).
+#[tokio::test]
+async fn recover_puts_back_the_data_a_killed_run_left_changed() {
+    let db = "interleave_test_recover";
+    let app = fresh(db, "CREATE TABLE t (x int); INSERT INTO t VALUES (1);").await;
+    {
+        let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+        let _left = Snapshot::take(&side, Duration::from_secs(5))
+            .await
+            .expect("take");
+        app.batch_execute("DELETE FROM t; INSERT INTO t VALUES (7), (8);")
+            .await
+            .unwrap();
+        // The run dies here: no restore, no remove.
+    }
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    assert!(Snapshot::recover(&side).await.expect("recover"));
+    assert_eq!(
+        text(&app, "SELECT string_agg(x::text, ',') FROM t").await,
+        "1"
+    );
+    assert_eq!(
+        text(
+            &app,
+            "SELECT count(*)::text FROM pg_namespace WHERE nspname LIKE 'interleave_snapshot%'"
+        )
+        .await,
+        "0"
+    );
+    assert!(!Snapshot::recover(&side).await.expect("nothing to do"));
+}

@@ -56,6 +56,10 @@ pub struct Config {
     /// The folder for every file a run writes.
     #[serde(default = "default_out")]
     pub out: PathBuf,
+    /// Skip the test-database checks (D-143). Only for a throwaway test
+    /// database that is remote or big.
+    #[serde(default)]
+    pub confirm_test_database: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -94,8 +98,10 @@ impl Config {
                 path.display()
             )
         })?;
-        let config: Config =
+        let mut config: Config =
             yaml_serde::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        config.database = expand_env(&config.database, |name| std::env::var(name).ok())
+            .map_err(|e| format!("{}: database: {e}", path.display()))?;
         if config.version != CONFIG_VERSION {
             return Err(format!(
                 "{}: version {} (this build reads {CONFIG_VERSION})",
@@ -105,6 +111,26 @@ impl Config {
         }
         Ok(config)
     }
+}
+
+/// Replace each `${NAME}` with that environment variable, so a password can
+/// stay out of `interleave.yaml` (D-145). An unset variable is an error.
+fn expand_env(text: &str, var: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after
+            .find('}')
+            .ok_or_else(|| format!("{text:?} has a `${{` without a `}}`"))?;
+        let name = &after[..end];
+        let value = var(name).ok_or_else(|| format!("environment variable {name} is not set"))?;
+        out.push_str(&value);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// What InterLeave makes of the `database` URL (D-136).
@@ -318,6 +344,10 @@ impl Stop {
 
 const STOPPED: &str = "stopped by a signal before the verdict";
 
+/// Said when a run finds and undoes what a run that died left (D-144).
+pub const RECOVERED: &str = "an earlier run stopped before it put the data back; \
+                             the data it saved is back now";
+
 /// The paths of one run, all in the `out` folder.
 struct Files {
     trace: PathBuf,
@@ -351,6 +381,18 @@ const RESET_TIMEOUT: Duration = Duration::from_secs(10);
 const HOLD_TIMEOUT: Duration = Duration::from_secs(3);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The recording holds request bodies, login tokens and test data, so a
+/// `.gitignore` of `*` keeps the out folder out of git (D-145). An existing
+/// `.gitignore` is left alone, and so is a folder that is the current one.
+fn ignore_in_git(out: &Path) -> Result<(), String> {
+    let file = out.join(".gitignore");
+    let here = std::env::current_dir().and_then(|d| d.canonicalize()).ok();
+    if file.exists() || out.canonicalize().ok() == here {
+        return Ok(());
+    }
+    std::fs::write(&file, "*\n").map_err(|e| format!("cannot write {}: {e}", file.display()))
+}
+
 /// `interleave run`. Returns the report; the caller prints it and picks the
 /// exit code.
 pub async fn run(
@@ -361,10 +403,15 @@ pub async fn run(
     let database = parse_database(&config.database, config.proxy)?;
     std::fs::create_dir_all(&config.out)
         .map_err(|e| format!("cannot create {}: {e}", config.out.display()))?;
+    ignore_in_git(&config.out)?;
     let files = Files::new(&config.out);
     let stop = Stop::new(signal);
     // Fail early on a bad login, before the app starts.
     let db = Db::connect(&database.direct).await?;
+    crate::safety::check(&db, database.upstream, config.confirm_test_database).await?;
+    if Snapshot::recover(&db).await? {
+        eprintln!("interleave: {RECOVERED}");
+    }
     let app_env = vec![
         ("DATABASE_URL", database.for_app.clone()),
         ("INTERLEAVE_DATABASE_URL", database.for_app.clone()),
@@ -374,7 +421,10 @@ pub async fn run(
     ];
     let wait = Duration::from_secs(config.app.wait_seconds.max(1));
 
-    eprintln!("interleave: [1/3] record");
+    eprintln!(
+        "interleave: [1/3] record. Requests are replayed many times: the app must use test \
+         keys for email, SMS and payments, never live ones"
+    );
     let record_args = RecordArgs {
         sql: ProxyArgs {
             listen: config.proxy,
@@ -448,6 +498,7 @@ pub async fn run(
             spread_ms: 0,
             hold_timeout: HOLD_TIMEOUT,
             db: database.direct.clone(),
+            confirm_test_database: config.confirm_test_database,
             reset_timeout: RESET_TIMEOUT,
             report_md: files.report_md.clone(),
             report_json: files.report_json.clone(),
@@ -568,10 +619,12 @@ pub fn init(path: &Path) -> Result<(), String> {
     if path.exists() {
         return Err(format!("{} already exists; not replaced", path.display()));
     }
-    let database = std::env::var("DATABASE_URL")
-        .ok()
-        .filter(|url| parse_database(url, default_proxy()).is_ok())
-        .unwrap_or_else(|| "postgres://postgres:postgres@127.0.0.1:5432/myapp_test".into());
+    // A set $DATABASE_URL is named, not copied, so its password stays out of
+    // the file (D-145).
+    let database = match std::env::var("DATABASE_URL") {
+        Ok(url) if parse_database(&url, default_proxy()).is_ok() => "${DATABASE_URL}".to_string(),
+        _ => "postgres://postgres@127.0.0.1:5432/myapp_test".to_string(),
+    };
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -595,10 +648,16 @@ version: 1
 
 # Your app's test database, with a superuser login. InterLeave saves its data
 # before the run, resets it between tries, and puts it back at the end.
+# ${{NAME}} is read from the environment, so a password can stay out of this
+# file. InterLeave stops if the database is not on this computer or a private
+# network, or is big (over 1 GB, or a table over 100,000 rows). If it really
+# is a throwaway test copy, add: confirm_test_database: true
 database: {database}
 
 app:
-  # How to start your app in the foreground. InterLeave starts it with
+  # How to start your app in the foreground. Replayed requests run many
+  # times, so give the app TEST keys for email, SMS and payments, never live
+  # ones. InterLeave starts it with
   # DATABASE_URL (and INTERLEAVE_DATABASE_URL, PGHOST, PGPORT) pointed at
   # InterLeave's proxy. If your app reads another variable, map it:
   #   command: DB_URL=$INTERLEAVE_DATABASE_URL npm start
@@ -676,6 +735,22 @@ mod tests {
             db.for_app,
             "postgres://u:p@ss@127.0.0.1:6432/db?sslmode=disable"
         );
+    }
+
+    #[test]
+    fn env_variables_in_the_database_are_filled_in() {
+        let var = |name: &str| (name == "PW").then(|| "s3cret".to_string());
+        assert_eq!(
+            expand_env("postgres://u:${PW}@127.0.0.1/db", var).unwrap(),
+            "postgres://u:s3cret@127.0.0.1/db"
+        );
+        assert_eq!(expand_env("no vars", var).unwrap(), "no vars");
+        assert!(
+            expand_env("${NOPE}", var)
+                .unwrap_err()
+                .contains("NOPE is not set")
+        );
+        assert!(expand_env("${PW", var).is_err());
     }
 
     #[test]

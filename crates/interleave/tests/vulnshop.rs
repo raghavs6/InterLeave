@@ -1134,6 +1134,13 @@ async fn run_finds_every_planted_bug_from_the_example_settings() {
         Some(4),
         "{output}"
     );
+    // The recording stays out of git (D-145).
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".gitignore"))
+            .ok()
+            .as_deref(),
+        Some("*\n")
+    );
     // The data is back, the saved copy is gone, and the app was stopped.
     assert!(invariant(db, "SELECT count(*) = 0 FROM redemptions").await);
     assert!(
@@ -1288,6 +1295,84 @@ out: {out}
         !invariant(
             db,
             "SELECT count(*) > 0 FROM pg_namespace WHERE nspname LIKE 'interleave_snapshot%'"
+        )
+        .await
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A database that does not look like a test copy (here: a table with more
+/// rows than test data has) stops the run before anything changes (D-143):
+/// exit 2, the app never starts, no saved copy is made.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_refuses_a_database_that_does_not_look_like_a_test_copy() {
+    let db = "vulnshop_test_run_guard";
+    fresh_db(db).await;
+    let pg = upstream();
+    let (client, connection) = tokio_postgres::connect(
+        &format!(
+            "host={} port={} user=postgres dbname={db}",
+            pg.ip(),
+            pg.port()
+        ),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .expect("connect to the test database");
+    tokio::spawn(connection);
+    client
+        .batch_execute(
+            "CREATE TABLE big AS SELECT g AS id FROM generate_series(1, 150000) g; ANALYZE big;",
+        )
+        .await
+        .expect("make a big table");
+    let dir = std::env::temp_dir().join(format!("interleave-run-guard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make temp dir");
+    let flag = dir.join("app-started");
+    let (app_port, proxy_port, recorder_port) = (free_port(), free_port(), free_port());
+    let text = format!(
+        "version: 1
+database: postgresql://postgres@{pg}/{db}
+app:
+  command: \"touch {flag}; sleep 30\"
+  address: 127.0.0.1:{app_port}
+proxy: 127.0.0.1:{proxy_port}
+recorder: 127.0.0.1:{recorder_port}
+out: {out}
+",
+        flag = flag.display(),
+        out = dir.display()
+    );
+    let config = dir.join("interleave.yaml");
+    std::fs::write(&config, &text).expect("write the settings");
+    let run = Command::new(env!("CARGO_BIN_EXE_interleave"))
+        .arg("run")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("run stops at once")
+        .expect("run ran");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("stopped before changing anything"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("table big has about 150000 rows"),
+        "{stderr}"
+    );
+    assert!(!flag.exists(), "the app was started");
+    assert!(
+        invariant(
+            db,
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname LIKE 'interleave_snapshot%')"
         )
         .await
     );

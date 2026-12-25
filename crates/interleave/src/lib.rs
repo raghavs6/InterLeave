@@ -23,6 +23,7 @@ mod gate;
 mod http;
 mod locks;
 pub mod run;
+mod safety;
 mod scenario;
 pub mod session;
 mod snapshot;
@@ -146,6 +147,11 @@ pub struct AttackArgs {
     /// Example: "host=127.0.0.1 port=5432 user=postgres dbname=shop".
     #[arg(long)]
     pub db: String,
+
+    /// Skip the test-database checks (a local or private host, under 1 GB,
+    /// no table over 100,000 rows). Only for a throwaway test database.
+    #[arg(long)]
+    pub confirm_test_database: bool,
 
     /// Seconds a reset waits for the app's locks before it fails.
     #[arg(long, default_value = "10", value_parser = parse_seconds)]

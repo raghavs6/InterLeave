@@ -88,6 +88,34 @@ impl Db {
         Ok(Db { client, driver })
     }
 
+    /// How big the database is: its size in bytes, and the largest user
+    /// table by Postgres's row estimate (D-143).
+    pub async fn size(&self) -> Result<(i64, f64, String), String> {
+        let row = self
+            .client
+            .query_one(
+                "SELECT pg_database_size(current_database()),
+                        coalesce((SELECT greatest(c.reltuples, 0)::float8 FROM pg_class c
+                                  JOIN pg_namespace n ON n.oid = c.relnamespace
+                                  WHERE c.relkind IN ('r', 'p')
+                                    AND n.nspname NOT IN ('information_schema', 'pg_catalog')
+                                    AND n.nspname NOT LIKE 'pg\\_%'
+                                    AND n.nspname NOT LIKE 'interleave\\_snapshot%'
+                                  ORDER BY c.reltuples DESC LIMIT 1), 0),
+                        coalesce((SELECT c.relname::text FROM pg_class c
+                                  JOIN pg_namespace n ON n.oid = c.relnamespace
+                                  WHERE c.relkind IN ('r', 'p')
+                                    AND n.nspname NOT IN ('information_schema', 'pg_catalog')
+                                    AND n.nspname NOT LIKE 'pg\\_%'
+                                    AND n.nspname NOT LIKE 'interleave\\_snapshot%'
+                                  ORDER BY c.reltuples DESC LIMIT 1), '')",
+                &[],
+            )
+            .await
+            .map_err(|e| format!("cannot read the database size: {}", db_error(&e)))?;
+        Ok((row.get(0), row.get(1), row.get(2)))
+    }
+
     /// Run the scenario's invariants. `true` only if the first column of the
     /// first row is the boolean true; an error is kept as text.
     pub async fn invariants(&self, invariants: &[String]) -> Vec<Result<bool, String>> {
@@ -245,11 +273,68 @@ impl Snapshot {
             .simple_query(&save)
             .await
             .map_err(|e| format!("cannot save the start data: {}", db_error(&e)))?;
+        // Keep the restore next to the copy, so a run that dies (kill -9,
+        // power loss) can be undone by the next one (D-144).
+        if schema == SCHEMA {
+            db.client
+                .batch_execute(&format!(
+                    "CREATE TABLE {SCHEMA}.restore_sql (sql text NOT NULL)"
+                ))
+                .await
+                .map_err(|e| format!("cannot save the start data: {}", db_error(&e)))?;
+            db.client
+                .execute(
+                    &format!("INSERT INTO {SCHEMA}.restore_sql VALUES ($1)"),
+                    &[&restore],
+                )
+                .await
+                .map_err(|e| format!("cannot save the start data: {}", db_error(&e)))?;
+        }
         Ok(Snapshot {
             schema,
             tables,
             restore,
         })
+    }
+
+    /// If an earlier run died before it put the data back, put back the
+    /// start data it saved, then drop its copy (D-144). `Ok(true)` if it did.
+    /// Without this, the next `take` would replace that copy with the
+    /// changed data, and the start data would be lost.
+    pub async fn recover(db: &Db) -> Result<bool, String> {
+        let found = db
+            .client
+            .query_one(
+                &format!("SELECT to_regclass('{SCHEMA}.restore_sql') IS NOT NULL"),
+                &[],
+            )
+            .await
+            .map_err(|e| format!("cannot look for a saved copy: {}", db_error(&e)))?
+            .get::<_, bool>(0);
+        if !found {
+            return Ok(false);
+        }
+        let sql: String = db
+            .client
+            .query_one(&format!("SELECT sql FROM {SCHEMA}.restore_sql"), &[])
+            .await
+            .map_err(|e| format!("cannot read the saved copy: {}", db_error(&e)))?
+            .get(0);
+        db.client.simple_query(&sql).await.map_err(|e| {
+            format!(
+                "an earlier run stopped before it put the data back, and its saved \
+                 copy cannot be restored ({}). Restore the database yourself, then \
+                 run: DROP SCHEMA {SCHEMA}, {PREFIX_SCHEMA} CASCADE",
+                db_error(&e)
+            )
+        })?;
+        db.client
+            .batch_execute(&format!(
+                "DROP SCHEMA IF EXISTS {SCHEMA}, {PREFIX_SCHEMA} CASCADE"
+            ))
+            .await
+            .map_err(|e| format!("cannot drop {SCHEMA}: {}", db_error(&e)))?;
+        Ok(true)
     }
 
     /// Put the start data back, in one transaction.
