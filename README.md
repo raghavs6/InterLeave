@@ -22,7 +22,7 @@ If your code is safe (for example it uses `SELECT ... FOR UPDATE`), request B wa
 
 You need your app, a Postgres **test** database, and a way to send your app some requests (API tests, a script, or curl).
 
-**1. Install.** Download a binary from the [releases](https://github.com/raghavs6/interleave/releases) page, or build it (needs Rust, a C compiler and libclang):
+**1. Install.** Build it (needs Rust, a C compiler and libclang), or download a binary from the [releases](https://github.com/raghavs6/interleave/releases) page once one is published:
 
 ```sh
 cargo install --locked --git https://github.com/raghavs6/interleave interleave

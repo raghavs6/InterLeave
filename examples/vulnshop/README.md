@@ -49,7 +49,7 @@ cargo run -p interleave -- record --listen 127.0.0.1:6432 --upstream 127.0.0.1:5
     --app 127.0.0.1:8000 --http-listen 127.0.0.1:8080
 DATABASE_URL=postgresql://postgres@127.0.0.1:6432/vulnshop uvicorn app:app --port 8000
 python record_demo.py --url http://127.0.0.1:8080
-# Ctrl-C the recorder: scenario.yaml has 8 requests, trace.jsonl has 40 lines, each tagged
+# Ctrl-C the recorder: scenario.yaml has 10 requests (both doctors of each rota), each statement tagged
 ```
 
 `scenario.example.yaml` is that recording, with the invariants from `race.py` added by hand.
