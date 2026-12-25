@@ -261,11 +261,7 @@ pub async fn attack(
 /// Restore the start data and drop the saved copy. An error is printed too,
 /// because the caller may already be on an error path.
 pub async fn put_back(db: &Db, snapshot: &Snapshot) -> Result<(), String> {
-    let result = async {
-        snapshot.restore(db).await?;
-        snapshot.remove(db).await
-    }
-    .await;
+    let result = snapshot.restore_and_remove(db).await;
     if let Err(e) = &result {
         eprintln!("interleave: {e}");
     }

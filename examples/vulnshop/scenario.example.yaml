@@ -93,7 +93,7 @@ requests:
   - 'user-agent: Python-urllib/3.13'
   - 'host: 127.0.0.1:8080'
   body: ''
-  status: 200
+  status: 409
 - id: 10
   method: POST
   path: /oncall/leave_safe?doctor=4
@@ -103,7 +103,7 @@ requests:
   - 'user-agent: Python-urllib/3.13'
   - 'host: 127.0.0.1:8080'
   body: ''
-  status: 200
+  status: 409
 # Added by hand, one per endpoint, from race.py.
 invariants:
 - "SELECT count(*) <= 1 FROM redemptions WHERE code = 'SAVE10'"

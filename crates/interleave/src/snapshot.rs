@@ -90,11 +90,16 @@ pub(crate) fn query_key(raw: &str) -> String {
 /// end up in a CI log. Handles `scheme://user:pw@host`, `?password=pw` and
 /// `password=pw`.
 pub(crate) fn hide_password(dsn: &str) -> String {
-    // The driver reads a URL only when it starts with one of these schemes;
-    // anything else is key=value, even if a value holds "://".
-    let url = ["postgres://", "postgresql://"]
-        .iter()
-        .find_map(|s| dsn.strip_prefix(s).map(|rest| (&s[..s.len() - 3], rest)));
+    // A URL starts with `postgres` or `postgresql`, maybe with a driver
+    // (`postgresql+psycopg`). Anything else is key=value, even if a value
+    // holds "://".
+    let url = dsn.split_once("://").filter(|(scheme, _)| {
+        let base = scheme.split_once('+').map_or(*scheme, |(b, _)| b);
+        matches!(base, "postgres" | "postgresql")
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'_')
+    });
     let Some((scheme, rest)) = url else {
         // key=value settings allow spaces and quotes around a value; rather
         // than parse that grammar, show none of it when a password is in it.
@@ -469,6 +474,9 @@ impl Snapshot {
             return Ok(false);
         };
         let sql: String = row.get(0);
+        // Restore and drop in one Query, so one transaction: a stop between
+        // the two cannot leave a done restore that the next run does again.
+        let sql = format!("{sql} DROP SCHEMA IF EXISTS {SCHEMA}, {PREFIX_SCHEMA} CASCADE;");
         db.client.simple_query(&sql).await.map_err(|e| {
             format!(
                 "an earlier run stopped before it put the data back, and its saved \
@@ -477,12 +485,6 @@ impl Snapshot {
                 db_error(&e)
             )
         })?;
-        db.client
-            .batch_execute(&format!(
-                "DROP SCHEMA IF EXISTS {SCHEMA}, {PREFIX_SCHEMA} CASCADE"
-            ))
-            .await
-            .map_err(|e| format!("cannot drop {SCHEMA}: {}", db_error(&e)))?;
         Ok(true)
     }
 
@@ -495,14 +497,35 @@ impl Snapshot {
             .map_err(|e| format!("cannot reset the data: {}", db_error(&e)))
     }
 
-    /// Remove the saved copy. Call after the last restore. Removing the
-    /// start data also removes a prefix copy that an early stop left behind.
-    pub async fn remove(&self, db: &Db) -> Result<(), String> {
-        let schemas = if self.schema == SCHEMA {
+    /// Put the start data back and drop the saved copy, in one transaction,
+    /// so the saved restore SQL is gone exactly when it has run.
+    pub async fn restore_and_remove(&self, db: &Db) -> Result<(), String> {
+        let sql = format!(
+            "{} DROP SCHEMA IF EXISTS {} CASCADE;",
+            self.restore,
+            self.schemas()
+        );
+        db.client
+            .simple_query(&sql)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("cannot reset the data: {}", db_error(&e)))
+    }
+
+    /// The schemas to drop: removing the start data also removes a prefix
+    /// copy that an early stop left behind.
+    fn schemas(&self) -> String {
+        if self.schema == SCHEMA {
             format!("{SCHEMA}, {PREFIX_SCHEMA}")
         } else {
             self.schema.to_string()
-        };
+        }
+    }
+
+    /// Remove the saved copy. Call after the last restore. Removing the
+    /// start data also removes a prefix copy that an early stop left behind.
+    pub async fn remove(&self, db: &Db) -> Result<(), String> {
+        let schemas = self.schemas();
         db.client
             .batch_execute(&format!("DROP SCHEMA IF EXISTS {schemas} CASCADE"))
             .await
@@ -586,6 +609,10 @@ mod tests {
         assert_eq!(
             hide_password("postgres://u@127.0.0.1/db?sslmode=disable&password=pw"),
             "postgres://u@127.0.0.1/db?sslmode=disable&password=***"
+        );
+        assert_eq!(
+            hide_password("postgresql+psycopg://u:pw@127.0.0.1:invalid/db"),
+            "postgresql+psycopg://u:***@127.0.0.1:invalid/db"
         );
         // key=value settings whose password holds "://" are not a URL.
         assert!(!hide_password("host=h password='a://b@c'").contains("a://b"));
