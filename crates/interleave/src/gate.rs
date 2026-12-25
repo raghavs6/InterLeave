@@ -26,12 +26,33 @@ use crate::locks::Monitor;
 /// Written by the server-to-app loop, read by the app-to-server loop.
 pub type BackendPid = Arc<AtomicU32>;
 
-/// Where to hold: before the batch that runs `sql` for the `occurrence`-th
-/// time on a connection (1 = the first time).
+/// Where to hold: before the batch that runs a statement like `sql` for the
+/// `occurrence`-th time on a connection (1 = the first time). "Like" means the
+/// same pg_query fingerprint, which ignores constants: an ORM that puts values
+/// in the SQL text (a new `updated_at` on every run) still matches (D-130).
+/// With an empty `fingerprint`, only the exact text matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoldPoint {
     pub sql: String,
+    pub fingerprint: String,
     pub occurrence: u32,
+}
+
+impl HoldPoint {
+    /// Does a run of `sql` count as a run of this hold point?
+    fn matches(&self, sql: &str) -> bool {
+        if sql == self.sql {
+            return true;
+        }
+        if self.fingerprint.is_empty() {
+            return false;
+        }
+        // Only called while the gate is armed, so the parse cost is paid
+        // only during a gated run. A statement that does not parse never
+        // matches.
+        pg_query::fingerprint(sql, 0, pg_query::FingerprintOptions::FULL_RELNAME)
+            .is_ok_and(|f| f.hex == self.fingerprint)
+    }
 }
 
 /// Why a held copy was let go.
@@ -146,7 +167,7 @@ impl Gate {
         let Some(point) = &state.point else {
             return Arrival::Pass;
         };
-        if state.done || point.sql != sql {
+        if state.done || !point.matches(sql) {
             return Arrival::Pass;
         }
         let ran = state.counts.get(&conn).copied().unwrap_or(0);
@@ -182,7 +203,7 @@ impl Gate {
         let Some(point) = &state.point else {
             return;
         };
-        if point.sql != sql {
+        if !point.matches(sql) {
             return;
         }
         let count = state.counts.entry(conn).or_insert(0);
@@ -245,6 +266,7 @@ mod tests {
         let gate = Gate::new(Duration::from_secs(timeout_s), None);
         gate.arm(HoldPoint {
             sql: WRITE.into(),
+            fingerprint: String::new(),
             occurrence: 1,
         });
         gate
@@ -350,6 +372,7 @@ mod tests {
         let gate = Gate::new(Duration::from_secs(3), None);
         gate.arm(HoldPoint {
             sql: WRITE.into(),
+            fingerprint: String::new(),
             occurrence: 2,
         });
         // Connection 1 runs the write once: not yet the hold point.
@@ -392,5 +415,36 @@ mod tests {
         let _waiter = must_wait(gate.arrive(1, WRITE));
         gate.ran(1, WRITE);
         assert!(!gate.disarm().pipelined);
+    }
+
+    /// Medusa (MikroORM) puts values in the SQL text, and `updated_at` is new
+    /// on every run, so the exact text never comes back (D-130).
+    #[test]
+    fn a_new_constant_still_matches_by_fingerprint() {
+        let recorded = "update promotion set used = 1, updated_at = '2026-12-23T21:34:11.427Z' where id = 'p1'";
+        let fingerprint =
+            pg_query::fingerprint(recorded, 0, pg_query::FingerprintOptions::FULL_RELNAME)
+                .expect("parses")
+                .hex;
+        let gate = Gate::new(Duration::from_secs(3), None);
+        gate.arm(HoldPoint {
+            sql: recorded.into(),
+            fingerprint,
+            occurrence: 2,
+        });
+        let first = "update promotion set used = 1, updated_at = '2026-12-23T21:34:27.881Z' where id = 'p1'";
+        let second = "update promotion set used = 2, updated_at = '2026-12-23T21:34:28.002Z' where id = 'p1'";
+        // The first run of the shape on connection 1 is not the 2nd.
+        assert!(passes(gate.arrive(1, first)));
+        gate.ran(1, first);
+        // Another table or another column list is another shape.
+        assert!(passes(
+            gate.arrive(1, "update cart set used = 1 where id = 'c1'")
+        ));
+        assert!(passes(
+            gate.arrive(1, "update promotion set used = 1 where id = 'p1'")
+        ));
+        assert!(passes(gate.arrive(1, "not sql at all")));
+        let _waiter = must_wait(gate.arrive(1, second));
     }
 }

@@ -41,6 +41,12 @@ pub struct Request {
     pub body_hex: bool,
     /// The status code of the app's answer.
     pub status: u16,
+    /// Added by hand: in the attack, copy B is the request with this id,
+    /// not a second copy of this one. Use it when two copies of one request
+    /// cannot race (the app locks it, as Medusa locks a cart) or when the
+    /// bug needs two different rows (write skew) (D-131).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_with: Option<u64>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -142,6 +148,18 @@ impl Scenario {
                 scenario.version
             )));
         }
+        // A hand-written pair must name another request in the file (D-131).
+        for r in &scenario.requests {
+            if let Some(other) = r.pair_with
+                && (other == r.id || !scenario.requests.iter().any(|o| o.id == other))
+            {
+                return Err(invalid(&format!(
+                    "{}: request {} has pair_with: {other}, which is not another request in the file",
+                    path.display(),
+                    r.id
+                )));
+            }
+        }
         Ok(scenario)
     }
 }
@@ -172,11 +190,13 @@ mod tests {
             body: String::new(),
             body_hex: false,
             status: 200,
+            pair_with: None,
         };
         text.set_body(br#"{"src": 1, "note": "it's: fine"}"#);
         let mut binary = text.clone();
         binary.id = 8;
         binary.set_body(&[0xff, 0x00, 0x41]);
+        binary.pair_with = Some(7);
         scenario.requests = vec![text, binary];
         scenario.invariants = vec!["SELECT count(*) <= 1 FROM redemptions".into()];
         scenario
@@ -221,6 +241,17 @@ mod tests {
         let err = Scenario::load(&path).unwrap_err();
         std::fs::remove_file(&path).ok();
         assert!(err.to_string().contains("version 2"), "{err}");
+
+        // pair_with must name another request in the file.
+        for (pair, why) in [("8", "itself"), ("99", "missing")] {
+            let text = format!(
+                "version: 1\napp: x\nrequests:\n- id: 8\n  method: POST\n  path: /a\n  headers: []\n  body: ''\n  status: 200\n  pair_with: {pair}\ninvariants: []\n"
+            );
+            std::fs::write(&path, text).unwrap();
+            let err = Scenario::load(&path).unwrap_err();
+            assert!(err.to_string().contains("pair_with"), "{why}: {err}");
+        }
+        std::fs::remove_file(&path).ok();
 
         let mut request = sample().requests[0].clone();
         request.body = "abc".into();

@@ -71,8 +71,18 @@ pub async fn run(
         if config.only.is_some_and(|only| only != number) {
             continue;
         }
+        let pair = pick_pair(scenario, candidate);
+        let a_id = match pair {
+            Ok((a, _)) => a.id,
+            Err(_) => candidate.request,
+        };
         let facts = Facts {
             number,
+            request: a_id,
+            pair: match pair {
+                Ok((a, b)) if a.id != b.id => Some((b.id, b.path.as_str())),
+                _ => None,
+            },
             method: &candidate.method,
             path: &candidate.path,
             table: &candidate.table,
@@ -80,15 +90,11 @@ pub async fn run(
             write: &candidate.write.sql,
             protection: &candidate.protection,
         };
-        let request = scenario.requests.iter().find(|r| r.id == candidate.request);
-        let one = match request {
-            None => facts.skipped(&format!(
-                "request {} is not in the scenario",
-                candidate.request
-            )),
-            Some(_) if !candidate.gateable => facts
+        let one = match pair {
+            Err(why) => facts.skipped(&why),
+            Ok(_) if !candidate.gateable => facts
                 .skipped("read and write are in one message; the gate cannot hold between them"),
-            Some(request) => {
+            Ok((a, b)) => {
                 let ctx = Context {
                     client: &client,
                     scenario,
@@ -96,15 +102,40 @@ pub async fn run(
                     snapshot,
                     config,
                 };
-                judge_one(&ctx, &facts, candidate, request, gate).await?
+                judge_one(&ctx, &facts, candidate, a, b, gate).await?
             }
         };
         judged.push(one);
     }
-    Ok(Report {
-        version: 1,
-        candidates: judged,
-    })
+    Ok(Report::new(judged))
+}
+
+/// Requests A and B for a candidate (D-131). A is the candidate's request;
+/// if another request of the same shape names a `pair_with`, that one is A,
+/// so a hand-written pair is found whichever request carries it. B is A's
+/// `pair_with`, or else a second copy of A.
+fn pick_pair<'a>(
+    scenario: &'a Scenario,
+    candidate: &Candidate,
+) -> Result<(&'a scenario::Request, &'a scenario::Request), String> {
+    let find = |id: u64| scenario.requests.iter().find(|r| r.id == id);
+    let a = candidate
+        .same_shape
+        .iter()
+        .filter_map(|&id| find(id))
+        .find(|r| r.pair_with.is_some())
+        .or_else(|| find(candidate.request))
+        .ok_or_else(|| format!("request {} is not in the scenario", candidate.request))?;
+    let b = match a.pair_with {
+        None => a,
+        Some(id) => find(id).ok_or_else(|| {
+            format!(
+                "request {} pairs with request {id}, which is not in the scenario",
+                a.id
+            )
+        })?,
+    };
+    Ok((a, b))
 }
 
 struct Context<'a> {
@@ -115,38 +146,54 @@ struct Context<'a> {
     config: &'a AttackConfig,
 }
 
-/// Serial, serial, gated, then the verdict (D-121).
+/// Serial runs, the gated run, then the verdict (D-121). For two copies of
+/// one request: A;B twice. For two different requests: A;B twice and B;A
+/// twice, because the two orders can leave different data (D-132).
 async fn judge_one(
     ctx: &Context<'_>,
     facts: &Facts<'_>,
     candidate: &Candidate,
-    request: &scenario::Request,
+    a: &scenario::Request,
+    b: &scenario::Request,
     gate: &Gate,
 ) -> Result<Judged, String> {
     let start = Instant::now();
-    let mut serial = Vec::new();
-    for _ in 0..2 {
-        ctx.snapshot.restore(ctx.db).await?;
-        let a = send(ctx.client, request, ctx.config, Duration::ZERO).await;
-        let b = send(ctx.client, request, ctx.config, Duration::ZERO).await;
-        serial.push(read_run(ctx, [a, b]).await?);
-    }
+    let ab = serial_pair(ctx, a, b).await?;
+    let ba = if a.id == b.id {
+        None
+    } else {
+        Some(serial_pair(ctx, b, a).await?)
+    };
     ctx.snapshot.restore(ctx.db).await?;
-    let (answers, outcome) = pair(ctx.client, candidate, request, gate, ctx.config).await;
+    let (answers, outcome) = pair(ctx.client, candidate, a, b, gate, ctx.config).await;
     let gated = read_run(ctx, answers).await?;
-    let serial: [Run; 2] = serial
-        .try_into()
-        .map_err(|_| "two serial runs expected".to_string())?;
-    let mut judged = verdict::judge(
-        facts,
-        &ctx.scenario.invariants,
-        &serial,
-        &gated,
-        &outcome,
-        ctx.config.hold_timeout,
-    );
+    let invariants = &ctx.scenario.invariants;
+    let hold_timeout = ctx.config.hold_timeout;
+    let mut judged = match ba {
+        None => verdict::judge(facts, invariants, &ab, &gated, &outcome, hold_timeout),
+        Some(ba) => {
+            verdict::judge_orders(facts, invariants, &[ab, ba], &gated, &outcome, hold_timeout)
+        }
+    };
     judged.ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(judged)
+}
+
+/// Two serial runs of `first` then `second`, each from the start data.
+async fn serial_pair(
+    ctx: &Context<'_>,
+    first: &scenario::Request,
+    second: &scenario::Request,
+) -> Result<[Run; 2], String> {
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        ctx.snapshot.restore(ctx.db).await?;
+        let x = send(ctx.client, first, ctx.config, Duration::ZERO).await;
+        let y = send(ctx.client, second, ctx.config, Duration::ZERO).await;
+        runs.push(read_run(ctx, [x, y]).await?);
+    }
+    runs.try_into()
+        .map_err(|_| "two serial runs expected".to_string())
 }
 
 /// What a run left: the answers, the data, the invariants.
@@ -158,21 +205,24 @@ async fn read_run(ctx: &Context<'_>, answers: [Result<u16, String>; 2]) -> Resul
     })
 }
 
-/// Arm the gate, send copy A and copy B, wait for both answers, disarm.
+/// Arm the gate, send A and B (B after the start spread), wait for both
+/// answers, disarm.
 async fn pair(
     client: &AppClient,
     candidate: &Candidate,
-    request: &scenario::Request,
+    a: &scenario::Request,
+    b: &scenario::Request,
     gate: &Gate,
     config: &AttackConfig,
 ) -> ([Result<u16, String>; 2], Outcome) {
     gate.arm(HoldPoint {
         sql: candidate.write.sql.clone(),
+        fingerprint: candidate.write.fingerprint.clone(),
         occurrence: candidate.write.occurrence,
     });
-    let a = send(client, request, config, Duration::ZERO);
-    let b = send(client, request, config, config.spread);
-    let (a, b) = tokio::join!(a, b);
+    let first = send(client, a, config, Duration::ZERO);
+    let second = send(client, b, config, config.spread);
+    let (a, b) = tokio::join!(first, second);
     // Disarm also lets go of a copy that is still held (its answer timed out).
     ([a, b], gate.disarm())
 }

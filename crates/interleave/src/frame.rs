@@ -560,6 +560,7 @@ mod gate_tests {
         let gate = Gate::new(Duration::from_secs(3), None);
         gate.arm(HoldPoint {
             sql: WRITE.into(),
+            fingerprint: String::new(),
             occurrence: 1,
         });
         gate
@@ -584,6 +585,7 @@ mod gate_tests {
         let gate = Gate::new(Duration::from_secs(3), None);
         gate.arm(HoldPoint {
             sql: "UPDATE t SET a = 1".into(),
+            fingerprint: String::new(),
             occurrence: 1,
         });
         let mut input = frame(b'Q', &cstr("SELECT a FROM t"));

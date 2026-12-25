@@ -67,16 +67,32 @@ pub struct Run {
     pub invariants: Vec<Result<bool, String>>,
 }
 
+/// The `report.json` format version. Bump it when a field changes meaning.
+pub const REPORT_VERSION: u32 = 2;
+
 /// `report.json`'s top level.
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
     pub version: u32,
+    /// One entry per proved bug: the race candidates of one request pair,
+    /// grouped (D-133).
+    pub findings: Vec<Finding>,
     pub candidates: Vec<Judged>,
 }
 
 impl Report {
+    pub fn new(candidates: Vec<Judged>) -> Report {
+        Report {
+            version: REPORT_VERSION,
+            findings: findings(&candidates),
+            candidates,
+        }
+    }
+
+    /// Proved race bugs: findings, not candidates. One bug can show up under
+    /// many candidates of one request (D-133).
     pub fn races(&self) -> usize {
-        self.count(Verdict::Race)
+        self.findings.len()
     }
 
     fn count(&self, verdict: Verdict) -> usize {
@@ -87,10 +103,106 @@ impl Report {
     }
 }
 
+/// One proved bug: every race candidate of one request pair (D-133).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    /// Request A's id in the scenario.
+    pub request: u64,
+    /// Request B's id, if B is another request (D-131).
+    pub pair_with: Option<u64>,
+    pub method: String,
+    pub path: String,
+    pub pair_path: Option<String>,
+    /// The candidates whose gated run proved it, by number.
+    pub candidates: Vec<usize>,
+    /// Their tables: each one is read, then written, by the request. The
+    /// read that guards the broken check is in one of them.
+    pub suspects: Vec<String>,
+    /// Tables whose rows differ from every serial order, in any of them.
+    pub tables_changed: Vec<String>,
+    /// Invariants broken in any of them.
+    pub invariants_failed: Vec<String>,
+    pub fix: String,
+}
+
+/// Group the race candidates by request pair, in candidate order (D-133).
+pub fn findings(candidates: &[Judged]) -> Vec<Finding> {
+    let mut out: Vec<Finding> = Vec::new();
+    for c in candidates.iter().filter(|c| c.verdict == Verdict::Race) {
+        let i = match out
+            .iter()
+            .position(|f| same_pair((f.request, f.pair_with), (c.request, c.pair_with)))
+        {
+            Some(i) => i,
+            None => {
+                out.push(Finding {
+                    request: c.request,
+                    pair_with: c.pair_with,
+                    method: c.method.clone(),
+                    path: c.path.clone(),
+                    pair_path: c.pair_path.clone(),
+                    candidates: Vec::new(),
+                    suspects: Vec::new(),
+                    tables_changed: Vec::new(),
+                    invariants_failed: Vec::new(),
+                    fix: c.fix.clone().unwrap_or_default(),
+                });
+                out.len() - 1
+            }
+        };
+        let f = &mut out[i];
+        f.candidates.push(c.number);
+        add(&mut f.suspects, &c.table);
+        for t in &c.proof.tables_changed {
+            add(&mut f.tables_changed, &t.table);
+        }
+        for sql in &c.proof.invariants_failed {
+            add(&mut f.invariants_failed, sql);
+        }
+    }
+    for f in &mut out {
+        if f.suspects.len() > 1 {
+            // Any hold point that lets both requests read before either
+            // writes breaks the same check, so the candidates cannot say
+            // which read is the guilty one (seen on Medusa: 8 candidates,
+            // one bug).
+            f.fix = format!(
+                "One bug, forced at {} hold points. The read that guards the broken check is in \
+                 one of these tables: {}. Lock that read with SELECT ... FOR UPDATE, or check \
+                 and write in one statement (UPDATE ... WHERE <the check>).",
+                f.candidates.len(),
+                f.suspects.join(", ")
+            );
+        }
+    }
+    out
+}
+
+/// A pair is a set: A with B is B with A (pair_with may be on either side).
+fn same_pair(x: (u64, Option<u64>), y: (u64, Option<u64>)) -> bool {
+    let key = |(a, b): (u64, Option<u64>)| {
+        let b = b.unwrap_or(a);
+        (a.min(b), a.max(b))
+    };
+    key(x) == key(y)
+}
+
+fn add(list: &mut Vec<String>, item: &str) {
+    if !list.iter().any(|x| x == item) {
+        list.push(item.to_string());
+    }
+}
+
 /// One candidate's verdict and its evidence.
 #[derive(Debug, Clone, Serialize)]
 pub struct Judged {
     pub number: usize,
+    /// Request A's id in the scenario.
+    pub request: u64,
+    /// Request B's id when B is another request (D-131); `None` for two
+    /// copies of request A.
+    pub pair_with: Option<u64>,
+    pub pair_path: Option<String>,
     pub method: String,
     pub path: String,
     pub table: String,
@@ -99,8 +211,12 @@ pub struct Judged {
     pub why: String,
     pub read: String,
     pub write: String,
-    /// The two serial runs' answers (empty if the candidate was skipped).
+    /// The serial runs' answers, in the order sent (empty if the candidate
+    /// was skipped): two runs, or four for a pair of different requests.
     pub serial: Vec<[Answer; 2]>,
+    /// For a pair of different requests: each serial run's order, `A then B`
+    /// or `B then A` (D-132). Empty for two copies of one request.
+    pub serial_orders: Vec<String>,
     pub gated: Option<Gated>,
     pub proof: Proof,
     /// Things worth knowing that are not proof.
@@ -151,6 +267,10 @@ pub struct TableDiff {
 /// The candidate's own facts, from `candidates.json`.
 pub struct Facts<'a> {
     pub number: usize,
+    /// Request A's id.
+    pub request: u64,
+    /// Request B's id and path, when B is another request (D-131).
+    pub pair: Option<(u64, &'a str)>,
     pub method: &'a str,
     pub path: &'a str,
     pub table: &'a str,
@@ -163,6 +283,9 @@ impl Facts<'_> {
     fn judged(&self, verdict: Verdict, why: String) -> Judged {
         Judged {
             number: self.number,
+            request: self.request,
+            pair_with: self.pair.map(|(id, _)| id),
+            pair_path: self.pair.map(|(_, path)| path.to_string()),
             method: self.method.into(),
             path: self.path.into(),
             table: self.table.into(),
@@ -171,6 +294,7 @@ impl Facts<'_> {
             read: self.read.into(),
             write: self.write.into(),
             serial: Vec::new(),
+            serial_orders: Vec::new(),
             gated: None,
             proof: Proof::default(),
             notes: Vec::new(),
@@ -302,6 +426,47 @@ pub fn judge(
         fix: (verdict == Verdict::Race).then(|| fix(facts.protection)),
         ..facts.judged(verdict, why)
     }
+}
+
+/// Judge a pair of different requests (D-132). A;B and B;A can leave
+/// different data (cart 1 or cart 2 gets the order), so each order has two
+/// serial runs of its own (for the noise), and the gated run is a race only
+/// if it matches neither order. `orders[0]` is A then B, `orders[1]` B then A.
+pub fn judge_orders(
+    facts: &Facts,
+    invariants: &[String],
+    orders: &[[Run; 2]; 2],
+    gated: &Run,
+    outcome: &Outcome,
+    hold_timeout: Duration,
+) -> Judged {
+    let mut all: Vec<Judged> = orders
+        .iter()
+        .map(|serial| judge(facts, invariants, serial, gated, outcome, hold_timeout))
+        .collect();
+    let serial: Vec<[Answer; 2]> = all.iter().flat_map(|j| j.serial.clone()).collect();
+    let pick = if all.iter().all(|j| j.verdict == Verdict::Race) {
+        0
+    } else {
+        all.iter()
+            .position(|j| j.verdict == Verdict::Safe)
+            .or_else(|| all.iter().position(|j| j.verdict != Verdict::Race))
+            .unwrap_or(0)
+    };
+    let mut out = all.swap_remove(pick);
+    if out.verdict == Verdict::Race {
+        out.why = if out.proof.invariants_failed.is_empty() {
+            "the gated run left data that neither serial order (A then B, B then A) leaves"
+        } else {
+            "an invariant holds in both serial orders but breaks in the gated run"
+        }
+        .to_string();
+    }
+    out.serial_orders = ["A then B", "A then B", "B then A", "B then A"]
+        .map(String::from)
+        .to_vec();
+    out.serial = serial;
+    out
 }
 
 fn sorted(answers: &[Answer; 2]) -> Vec<String> {
@@ -466,12 +631,55 @@ fn label(verdict: Verdict) -> &'static str {
 }
 
 fn totals(report: &Report) -> String {
+    let race_candidates = report.count(Verdict::Race);
+    let races = if race_candidates == report.races() {
+        format!("{} race bugs", report.races())
+    } else {
+        format!(
+            "{} race bugs (from {} candidates)",
+            report.races(),
+            race_candidates
+        )
+    };
     format!(
-        "{} race bugs, {} safe, {} inconclusive\n",
-        report.count(Verdict::Race),
+        "{races}, {} safe, {} inconclusive\n",
         report.count(Verdict::Safe),
         report.count(Verdict::Inconclusive)
     )
+}
+
+/// "POST /a" or "POST /a with request 6 (POST /b)".
+fn requests_line(method: &str, path: &str, pair: Option<(u64, &str)>) -> String {
+    match pair {
+        None => format!("{method} {path}"),
+        Some((id, other)) => format!("{method} {path}, paired with request {id} ({other})"),
+    }
+}
+
+fn finding_pair(f: &Finding) -> Option<(u64, &str)> {
+    f.pair_with.zip(f.pair_path.as_deref())
+}
+
+fn judged_pair(c: &Judged) -> Option<(u64, &str)> {
+    c.pair_with.zip(c.pair_path.as_deref())
+}
+
+/// The findings on stdout: one block per proved bug (D-133).
+fn findings_summary(report: &Report) -> String {
+    let mut out = String::new();
+    for (i, f) in report.findings.iter().enumerate() {
+        out += &format!(
+            "RACE BUG {}: {}\n   proved by candidates {:?}\n",
+            i + 1,
+            requests_line(&f.method, &f.path, finding_pair(f)),
+            f.candidates
+        );
+        if f.suspects.len() > 1 {
+            out += &format!("   suspect tables: {}\n", f.suspects.join(", "));
+        }
+        out += &format!("   fix: {}\n", f.fix);
+    }
+    out
 }
 
 fn answers(a: &[Answer; 2]) -> String {
@@ -483,11 +691,10 @@ pub fn summary(report: &Report) -> String {
     let mut out = String::new();
     for c in &report.candidates {
         out += &format!(
-            "{}. {}: {} {}  (table {}): {}\n",
+            "{}. {}: {}  (table {}): {}\n",
             c.number,
             label(c.verdict),
-            c.method,
-            c.path,
+            requests_line(&c.method, &c.path, judged_pair(c)),
             c.table,
             c.why
         );
@@ -519,26 +726,58 @@ pub fn summary(report: &Report) -> String {
             out += &format!("   note: {note}\n");
         }
     }
+    // Grouping helps only when one bug shows up under several candidates.
+    if report.races() < report.count(Verdict::Race) {
+        out += &findings_summary(report);
+    }
     out + &totals(report)
 }
 
 /// `report.md`: everything in `report.json`, for people.
 pub fn markdown(report: &Report) -> String {
     let mut out = format!("# InterLeave report\n\n{}\n", totals(report));
+    if !report.findings.is_empty() {
+        out += "## Race bugs\n\n";
+        for (i, f) in report.findings.iter().enumerate() {
+            out += &format!(
+                "### Bug {}: {}\n\n- Proved by candidates: {}\n- Tables read, then written: {}\n",
+                i + 1,
+                requests_line(&f.method, &f.path, finding_pair(f)),
+                f.candidates
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                f.suspects.join(", ")
+            );
+            if !f.tables_changed.is_empty() {
+                out += &format!("- Tables that differ: {}\n", f.tables_changed.join(", "));
+            }
+            for sql in &f.invariants_failed {
+                out += &format!("- Invariant broken: `{sql}`\n");
+            }
+            out += &format!("\n**Likely fix:** {}\n\n", f.fix);
+        }
+    }
+    out += "## Candidates\n\n";
     for c in &report.candidates {
         out += &format!(
-            "## {}. {}: {} {}\n\n{}.\n\n- Table: `{}`\n- Read: `{}`\n- Write: `{}`\n",
+            "### {}. {}: {}\n\n{}.\n\n- Table: `{}`\n- Read: `{}`\n- Write: `{}`\n",
             c.number,
             label(c.verdict),
-            c.method,
-            c.path,
+            requests_line(&c.method, &c.path, judged_pair(c)),
             capitalize(&c.why),
             c.table,
             c.read,
             c.write
         );
         for (i, s) in c.serial.iter().enumerate() {
-            out += &format!("- Serial run {}: answers {}\n", i + 1, answers(s));
+            let order = c
+                .serial_orders
+                .get(i)
+                .map(|o| format!(" ({o})"))
+                .unwrap_or_default();
+            out += &format!("- Serial run {}{order}: answers {}\n", i + 1, answers(s));
         }
         if let Some(g) = &c.gated {
             out += &format!(
@@ -638,6 +877,8 @@ mod tests {
 
     const FACTS: Facts = Facts {
         number: 1,
+        request: 3,
+        pair: None,
         method: "POST",
         path: "/redeem?code=SAVE10",
         table: "coupons",
@@ -849,10 +1090,7 @@ mod tests {
             released(Release::SecondCopy),
         );
         let skipped = Facts { number: 2, ..FACTS }.skipped("why");
-        let report = Report {
-            version: 1,
-            candidates: vec![race, skipped],
-        };
+        let report = Report::new(vec![race, skipped]);
         assert_eq!(
             summary(&report),
             "1. RACE BUG: POST /redeem?code=SAVE10  (table coupons): an invariant holds one \
@@ -875,5 +1113,158 @@ mod tests {
             md.contains("  - only in the gated run: `code=SAVE10, at=x`"),
             "{md}"
         );
+    }
+
+    /// Two different requests (cart 1, cart 2) and a code with limit 1: A;B
+    /// gives cart 1 the use, B;A gives it to cart 2 (D-132).
+    fn carts(won: &[&str]) -> State {
+        let rows: Vec<(&str, &str, &str)> = won.iter().map(|c| ("1", *c, "x")).collect();
+        state(&rows)
+    }
+
+    const PAIR: Facts = Facts {
+        pair: Some((6, "/carts/2/complete")),
+        ..FACTS
+    };
+
+    #[test]
+    fn a_pair_that_matches_the_other_order_is_safe() {
+        let ab = [
+            run([200, 400], carts(&["cart1"]), &[]),
+            run([200, 400], carts(&["cart1"]), &[]),
+        ];
+        let ba = [
+            run([200, 400], carts(&["cart2"]), &[]),
+            run([200, 400], carts(&["cart2"]), &[]),
+        ];
+        let gated = run([400, 200], carts(&["cart2"]), &[]);
+        let outcome = released(Release::SecondCopy);
+        // Compared with A;B alone it looks like a race: the false alarm seen
+        // on Medusa 2.18.0.
+        let one_order = judge(&PAIR, &[], &ab, &gated, &outcome, Duration::from_secs(3));
+        assert_eq!(one_order.verdict, Verdict::Race);
+        let both = judge_orders(
+            &PAIR,
+            &[],
+            &[ab, ba],
+            &gated,
+            &outcome,
+            Duration::from_secs(3),
+        );
+        assert_eq!(both.verdict, Verdict::Safe, "{both:?}");
+        assert_eq!(both.serial.len(), 4);
+        assert_eq!(both.serial_orders[2], "B then A");
+        assert_eq!((both.request, both.pair_with), (3, Some(6)));
+    }
+
+    #[test]
+    fn a_pair_that_matches_neither_order_is_a_race() {
+        let ab = [
+            run([200, 400], carts(&["cart1"]), &[]),
+            run([200, 400], carts(&["cart1"]), &[]),
+        ];
+        let ba = [
+            run([200, 400], carts(&["cart2"]), &[]),
+            run([200, 400], carts(&["cart2"]), &[]),
+        ];
+        let gated = run([200, 200], carts(&["cart1", "cart2"]), &[]);
+        let j = judge_orders(
+            &PAIR,
+            &[],
+            &[ab, ba],
+            &gated,
+            &released(Release::SecondCopy),
+            Duration::from_secs(3),
+        );
+        assert_eq!(j.verdict, Verdict::Race);
+        assert!(j.why.contains("neither serial order"), "{}", j.why);
+        let md = markdown(&Report::new(vec![j]));
+        assert!(
+            md.contains("paired with request 6 (/carts/2/complete)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("Serial run 3 (B then A): answers 200, 400"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn races_of_one_request_pair_are_one_finding() {
+        let race = |number: usize, request: u64, table: &str| {
+            let one = state(&[("1", "SAVE10", "x")]);
+            let two = state(&[("1", "SAVE10", "x"), ("2", "SAVE10", "x")]);
+            let facts = Facts {
+                number,
+                request,
+                table,
+                ..FACTS
+            };
+            judge(
+                &facts,
+                &[],
+                &[run([200, 409], one.clone(), &[]), run([200, 409], one, &[])],
+                &run([200, 200], two, &[]),
+                &released(Release::SecondCopy),
+                Duration::from_secs(3),
+            )
+        };
+        let report = Report::new(vec![
+            race(1, 3, "cart"),
+            race(2, 3, "payment"),
+            race(3, 3, "promotion"),
+            race(4, 9, "stock"),
+        ]);
+        assert_eq!(report.races(), 2);
+        assert_eq!(report.findings[0].candidates, [1, 2, 3]);
+        assert_eq!(
+            report.findings[0].suspects,
+            ["cart", "payment", "promotion"]
+        );
+        assert_eq!(report.findings[0].tables_changed, ["redemptions"]);
+        assert!(report.findings[0].fix.contains("3 hold points"));
+        assert_eq!(report.findings[1].candidates, [4]);
+        let text = summary(&report);
+        assert!(
+            text.ends_with("2 race bugs (from 4 candidates), 0 safe, 0 inconclusive\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "RACE BUG 1: POST /redeem?code=SAVE10\n   proved by candidates [1, 2, 3]"
+            ),
+            "{text}"
+        );
+        assert!(markdown(&report).contains("### Bug 1: POST /redeem?code=SAVE10"));
+    }
+
+    /// Found by the attack on the diff: `pair_with` written on both requests
+    /// (3 -> 6 and 6 -> 3) is one pair, so one bug must be one finding.
+    #[test]
+    fn a_pair_named_from_both_sides_is_one_finding() {
+        let one = state(&[("1", "SAVE10", "x")]);
+        let two = state(&[("1", "SAVE10", "x"), ("2", "SAVE10", "x")]);
+        let race = |number: usize, request: u64, pair: u64| {
+            let facts = Facts {
+                number,
+                request,
+                pair: Some((pair, "/other")),
+                ..FACTS
+            };
+            judge(
+                &facts,
+                &[],
+                &[
+                    run([200, 409], one.clone(), &[]),
+                    run([200, 409], one.clone(), &[]),
+                ],
+                &run([200, 200], two.clone(), &[]),
+                &released(Release::SecondCopy),
+                Duration::from_secs(3),
+            )
+        };
+        let report = Report::new(vec![race(1, 3, 6), race(2, 6, 3)]);
+        assert_eq!(report.races(), 1, "{:?}", report.findings);
+        assert_eq!(report.findings[0].candidates, [1, 2]);
     }
 }
