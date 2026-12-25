@@ -63,24 +63,42 @@ WHERE schemaname NOT IN ('information_schema', 'interleave_snapshot', 'interleav
 ORDER BY schemaname, sequencename";
 
 /// `dsn` with its password replaced by `***`, for error messages that may
-/// end up in a CI log. Handles `scheme://user:pw@host` and `password=pw`.
-fn hide_password(dsn: &str) -> String {
-    if let Some((scheme, rest)) = dsn.split_once("://") {
-        let end = rest.find(['/', '?']).unwrap_or(rest.len());
-        if let Some((login, host)) = rest[..end].rsplit_once('@')
-            && let Some((user, _)) = login.split_once(':')
-        {
-            return format!("{scheme}://{user}:***@{host}{}", &rest[end..]);
+/// end up in a CI log. Handles `scheme://user:pw@host`, `?password=pw` and
+/// `password=pw`.
+pub(crate) fn hide_password(dsn: &str) -> String {
+    let Some((scheme, rest)) = dsn.split_once("://") else {
+        return dsn
+            .split_whitespace()
+            .map(|kv| match kv.split_once('=') {
+                Some(("password", _)) => "password=***".to_string(),
+                _ => kv.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    };
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let authority = match authority.rsplit_once('@') {
+        Some((login, host)) => match login.split_once(':') {
+            Some((user, _)) => format!("{user}:***@{host}"),
+            None => authority.to_string(),
+        },
+        None => authority.to_string(),
+    };
+    let tail = match tail.split_once('?') {
+        Some((path, query)) => {
+            let query: Vec<String> = query
+                .split('&')
+                .map(|kv| match kv.split_once('=') {
+                    Some(("password", _)) => "password=***".to_string(),
+                    _ => kv.to_string(),
+                })
+                .collect();
+            format!("{path}?{}", query.join("&"))
         }
-        return dsn.to_string();
-    }
-    dsn.split_whitespace()
-        .map(|kv| match kv.split_once('=') {
-            Some(("password", _)) => "password=***".to_string(),
-            _ => kv.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        None => tail.to_string(),
+    };
+    format!("{scheme}://{authority}{tail}")
 }
 
 /// A side connection to the app's database, as a superuser (D-120). The task
@@ -125,13 +143,21 @@ impl Db {
         Ok(row.get(0))
     }
 
-    /// How big the database is: its size in bytes, and the largest user
-    /// table by Postgres's row estimate (D-143).
+    /// How big the database is: its size in bytes without InterLeave's
+    /// saved copies, and the largest user table by Postgres's row estimate
+    /// (D-143). A table never analyzed has no estimate and counts as 0 rows.
     pub async fn size(&self) -> Result<(i64, f64, String), String> {
         let row = self
             .client
             .query_one(
-                "SELECT pg_database_size(current_database()),
+                // InterLeave's own saved copies do not count: a run killed
+                // after it saved a big copy must still pass, to recover.
+                "SELECT pg_database_size(current_database())
+                          - coalesce((SELECT sum(pg_total_relation_size(c.oid))::int8
+                                      FROM pg_class c
+                                      JOIN pg_namespace n ON n.oid = c.relnamespace
+                                      WHERE c.relkind IN ('r', 'p', 'm')
+                                        AND n.nspname LIKE 'interleave\\_snapshot%'), 0),
                         coalesce((SELECT greatest(c.reltuples, 0)::float8 FROM pg_class c
                                   JOIN pg_namespace n ON n.oid = c.relnamespace
                                   WHERE c.relkind IN ('r', 'p')
@@ -351,12 +377,17 @@ impl Snapshot {
         if !found {
             return Ok(false);
         }
-        let sql: String = db
+        let row = db
             .client
-            .query_one(&format!("SELECT sql FROM {SCHEMA}.restore_sql"), &[])
+            .query_opt(&format!("SELECT sql FROM {SCHEMA}.restore_sql"), &[])
             .await
-            .map_err(|e| format!("cannot read the saved copy: {}", db_error(&e)))?
-            .get(0);
+            .map_err(|e| format!("cannot read the saved copy: {}", db_error(&e)))?;
+        // No row: the run stopped while it was still saving, before it
+        // changed any data. The next save replaces the half-made copy.
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let sql: String = row.get(0);
         db.client.simple_query(&sql).await.map_err(|e| {
             format!(
                 "an earlier run stopped before it put the data back, and its saved \
@@ -470,6 +501,10 @@ mod tests {
         assert_eq!(
             hide_password("postgresql://shop@127.0.0.1/db"),
             "postgresql://shop@127.0.0.1/db"
+        );
+        assert_eq!(
+            hide_password("postgres://u@127.0.0.1/db?sslmode=disable&password=pw"),
+            "postgres://u@127.0.0.1/db?sslmode=disable&password=***"
         );
         assert_eq!(
             hide_password("host=h user=u password=secret dbname=d"),

@@ -321,3 +321,28 @@ async fn recover_puts_back_the_data_a_killed_run_left_changed() {
     );
     assert!(!Snapshot::recover(&side).await.expect("nothing to do"));
 }
+
+/// A run killed while it was still saving leaves `restore_sql` with no row.
+/// Nothing was changed yet, so recover does nothing and the next save works.
+#[tokio::test]
+async fn recover_skips_a_copy_that_was_never_finished() {
+    let db = "interleave_test_recover_half";
+    let app = fresh(
+        db,
+        "CREATE TABLE t (x int); INSERT INTO t VALUES (1);\
+         CREATE SCHEMA interleave_snapshot;\
+         CREATE TABLE interleave_snapshot.restore_sql (sql text NOT NULL);",
+    )
+    .await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    assert!(!Snapshot::recover(&side).await.expect("recover"));
+    let snapshot = Snapshot::take(&side, Duration::from_secs(5))
+        .await
+        .expect("take");
+    app.batch_execute("INSERT INTO t VALUES (2)").await.unwrap();
+    snapshot.restore(&side).await.expect("restore");
+    assert_eq!(
+        text(&app, "SELECT string_agg(x::text, ',') FROM t").await,
+        "1"
+    );
+}

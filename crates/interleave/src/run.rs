@@ -25,7 +25,7 @@ use tokio::sync::watch;
 use crate::analyze;
 use crate::scenario::Scenario;
 use crate::session::{self, BoxError};
-use crate::snapshot::{Db, Snapshot};
+use crate::snapshot::{Db, Snapshot, hide_password};
 use crate::verdict::Report;
 use crate::{AttackArgs, ProxyArgs, RecordArgs};
 
@@ -123,7 +123,7 @@ fn expand_env(text: &str, var: impl Fn(&str) -> Option<String>) -> Result<String
         let after = &rest[start + 2..];
         let end = after
             .find('}')
-            .ok_or_else(|| format!("{text:?} has a `${{` without a `}}`"))?;
+            .ok_or_else(|| "a `${` has no closing `}`".to_string())?;
         let name = &after[..end];
         let value = var(name).ok_or_else(|| format!("environment variable {name} is not set"))?;
         out.push_str(&value);
@@ -149,7 +149,7 @@ pub struct Database {
 /// the two URLs. A scheme like `postgresql+psycopg` (SQLAlchemy) is kept for
 /// the app and cut to `postgresql` for InterLeave's own login.
 pub fn parse_database(url: &str, proxy: SocketAddr) -> Result<Database, String> {
-    let bad = |why: &str| format!("database {url:?}: {why}");
+    let bad = |why: &str| format!("database {:?}: {why}", hide_password(url));
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| bad("expected a URL like postgres://user@127.0.0.1:5432/db"))?;
@@ -164,6 +164,18 @@ pub fn parse_database(url: &str, proxy: SocketAddr) -> Result<Database, String> 
     };
     if host_port.contains(',') {
         return Err(bad("name one host only"));
+    }
+    // The driver lets these options override the host in the URL. Then the
+    // proxy, the test-database guard and InterLeave's own login could each
+    // reach a different server (D-143).
+    let options = tail.split_once('?').map(|(_, q)| q).unwrap_or("");
+    if options
+        .split('&')
+        .any(|kv| matches!(kv.split('=').next(), Some("host" | "hostaddr" | "port")))
+    {
+        return Err(bad(
+            "put the host and port in the URL itself, not in ?host=, ?hostaddr= or ?port=",
+        ));
     }
     // `[::1]:5432` or `host:5432` or `host`.
     let (host, port) = match host_port.rsplit_once(':') {
@@ -408,7 +420,13 @@ pub async fn run(
     let stop = Stop::new(signal);
     // Fail early on a bad login, before the app starts.
     let db = Db::connect(&database.direct).await?;
-    crate::safety::check(&db, database.upstream, config.confirm_test_database).await?;
+    crate::safety::check(
+        &db,
+        &database.direct,
+        database.upstream,
+        config.confirm_test_database,
+    )
+    .await?;
     if Snapshot::recover(&db).await? {
         eprintln!("interleave: {RECOVERED}");
     }
@@ -664,8 +682,13 @@ async fn check(path: &Path) -> Result<(), String> {
                         Ok(false) => say(false, "the login is not a superuser; InterLeave needs one to reset the data (use the postgres login of your test database)".into()),
                         Err(e) => say(false, e),
                     }
-                    match crate::safety::check(&db, database.upstream, config.confirm_test_database)
-                        .await
+                    match crate::safety::check(
+                        &db,
+                        &database.direct,
+                        database.upstream,
+                        config.confirm_test_database,
+                    )
+                    .await
                     {
                         Ok(()) => say(true, "it looks like a test database".into()),
                         Err(e) => say(false, e),
@@ -880,11 +903,16 @@ mod tests {
             ("mysql://u@127.0.0.1/db", "scheme"),
             ("postgres://u@127.0.0.1:abc/db", "port"),
             ("postgres://u@h1:5432,h2:5432/db", "one host"),
-            ("postgres:///db?host=/tmp", "TCP host"),
+            ("postgres:///db", "TCP host"),
+            ("postgres:///db?host=/tmp", "?host="),
+            ("postgres://u@127.0.0.1/db?hostaddr=52.1.2.3", "?hostaddr="),
         ] {
             let err = parse_database(url, proxy()).unwrap_err();
             assert!(err.contains(why), "{url}: {err}");
         }
+        // A bad URL's error never shows its password.
+        let err = parse_database("postgres://u:s3cret@127.0.0.1:abc/db", proxy()).unwrap_err();
+        assert!(!err.contains("s3cret"), "{err}");
     }
 
     #[test]
@@ -932,11 +960,24 @@ mod tests {
         let written = std::fs::read_to_string(&path).unwrap();
         let config = Config::load(&path).expect("the template loads as it is");
         assert_eq!(config.app.command, "npm start");
-        // The second time it checks the file: the example database is not
-        // there, so there is something to fix, and the file is not changed.
+        assert!(!written.is_empty());
+        // The second time it checks the file and changes nothing. Port 1 has
+        // no Postgres, so there is something to fix whatever $DATABASE_URL is.
+        let fixture: String = written
+            .lines()
+            .map(|line| {
+                if line.starts_with("database:") {
+                    "database: postgres://postgres@127.0.0.1:1/nope\n".to_string()
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect();
+        assert!(fixture.contains("127.0.0.1:1/nope"));
+        std::fs::write(&path, &fixture).unwrap();
         let err = init(&path).await.unwrap_err();
         assert!(err.contains("to fix"), "{err}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), fixture);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

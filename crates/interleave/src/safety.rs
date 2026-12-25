@@ -4,9 +4,11 @@
 //! on this computer or a private network, and small. A person can confirm a
 //! database that fails a check; nothing is changed until then.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, ToSocketAddrs};
 
-use crate::snapshot::Db;
+use tokio_postgres::config::Host;
+
+use crate::snapshot::{Db, hide_password};
 
 /// Larger than this does not look like a test database.
 const MAX_BYTES: i64 = 1 << 30;
@@ -26,14 +28,44 @@ fn is_local(ip: IpAddr) -> bool {
     }
 }
 
-/// Why `upstream` and the database's size do not look like a test
-/// database. Empty: it looks like one.
-fn reasons(upstream: SocketAddr, bytes: i64, rows: f64, table: &str) -> Vec<String> {
+/// Every address that InterLeave's own login `dsn` may connect to. A
+/// `hostaddr` wins over the host name, as in the driver. A Unix socket is
+/// on this computer, so it adds nothing.
+fn addresses(dsn: &str) -> Result<Vec<IpAddr>, String> {
+    let config: tokio_postgres::Config = dsn
+        .parse()
+        .map_err(|e| format!("cannot read the database login {}: {e}", hide_password(dsn)))?;
+    if !config.get_hostaddrs().is_empty() {
+        return Ok(config.get_hostaddrs().to_vec());
+    }
+    let ports = config.get_ports();
     let mut out = Vec::new();
-    if !is_local(upstream.ip()) {
+    for (i, host) in config.get_hosts().iter().enumerate() {
+        let port = ports.get(i).or(ports.first()).copied().unwrap_or(5432);
+        if let Host::Tcp(name) = host {
+            let found = (name.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|e| format!("cannot resolve {name}: {e}"))?;
+            out.extend(found.map(|a| a.ip()));
+        }
+    }
+    Ok(out)
+}
+
+/// Why the addresses and the database's size do not look like a test
+/// database. Empty: it looks like one.
+fn reasons(ips: &[IpAddr], bytes: i64, rows: f64, table: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut far: Vec<String> = ips
+        .iter()
+        .filter(|ip| !is_local(**ip))
+        .map(|ip| ip.to_string())
+        .collect();
+    far.dedup();
+    if !far.is_empty() {
         out.push(format!(
             "it is at {}, which is not this computer or a private network",
-            upstream.ip()
+            far.join(", ")
         ));
     }
     if bytes > MAX_BYTES {
@@ -49,14 +81,23 @@ fn reasons(upstream: SocketAddr, bytes: i64, rows: f64, table: &str) -> Vec<Stri
 }
 
 /// Refuse a database that does not look like a test database, unless the
-/// person confirmed it is one.
-pub async fn check(db: &Db, upstream: SocketAddr, confirmed: bool) -> Result<(), String> {
+/// person confirmed it is one. `dsn` is InterLeave's own login (where the
+/// resets go); `upstream` is where the proxy sends the app. Both must be
+/// local.
+pub async fn check(
+    db: &Db,
+    dsn: &str,
+    upstream: std::net::SocketAddr,
+    confirmed: bool,
+) -> Result<(), String> {
     if confirmed {
         eprintln!("interleave: test-database checks skipped (you confirmed it is a test database)");
         return Ok(());
     }
+    let mut ips = addresses(dsn)?;
+    ips.push(upstream.ip());
     let (bytes, rows, table) = db.size().await?;
-    let why = reasons(upstream, bytes, rows, &table);
+    let why = reasons(&ips, bytes, rows, &table);
     if why.is_empty() {
         return Ok(());
     }
@@ -92,13 +133,32 @@ mod tests {
 
     #[test]
     fn a_big_or_remote_database_gets_reasons() {
-        let local: SocketAddr = "127.0.0.1:5432".parse().unwrap();
-        assert!(reasons(local, 50 << 20, 1_000.0, "orders").is_empty());
-        let remote: SocketAddr = "52.1.2.3:5432".parse().unwrap();
-        let why = reasons(remote, 3 << 30, 2_000_000.0, "orders");
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(reasons(&[local], 50 << 20, 1_000.0, "orders").is_empty());
+        let remote: IpAddr = "52.1.2.3".parse().unwrap();
+        let why = reasons(&[local, remote], 3 << 30, 2_000_000.0, "orders");
         assert_eq!(why.len(), 3, "{why:?}");
         assert!(why[0].contains("52.1.2.3"));
         assert!(why[1].contains("3.0 GB"));
         assert!(why[2].contains("orders") && why[2].contains("2000000"));
+    }
+
+    #[test]
+    fn the_login_address_is_read_like_the_driver_reads_it() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // hostaddr wins over the host name.
+        assert_eq!(
+            addresses("postgresql://u@127.0.0.1/db?hostaddr=52.1.2.3").unwrap(),
+            [ip("52.1.2.3")]
+        );
+        assert_eq!(
+            addresses("host=10.0.0.5 port=5433 user=u").unwrap(),
+            [ip("10.0.0.5")]
+        );
+        assert!(
+            addresses("host=/var/run/postgresql user=u")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

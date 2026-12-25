@@ -26,9 +26,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo build --release --locked -p interleave
+      # The tag name comes in through env, never pasted into the script, so a
+      # tag cannot run as shell code.
       - name: Pack
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
         run: |
-          name=interleave-${{ github.ref_name }}-${{ matrix.target }}
+          name="interleave-$TAG-$TARGET"
           mkdir "$name"
           cp target/release/interleave README.md LICENSE "$name/"
           tar czf "$name.tar.gz" "$name"
@@ -48,4 +53,6 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" --repo "${{ github.repository }}" --generate-notes interleave-*.tar.gz
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: gh release create "$TAG" --repo "$REPO" --generate-notes interleave-*.tar.gz
