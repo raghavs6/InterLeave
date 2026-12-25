@@ -62,6 +62,15 @@ def health():
 # --- Coupon pair: check-then-insert --------------------------------------------------
 
 
+@app.post("/coupons")
+def create_coupon(code: str):
+    """Make a new unused coupon. A request recorded before /redeem can create the
+    coupon it redeems, so the attack must replay it first (D-142)."""
+    with pool.connection() as conn:
+        conn.execute("INSERT INTO coupons (code) VALUES (%s)", (code,))
+    return {"ok": True}
+
+
 @app.post("/redeem")
 def redeem(code: str):
     """RACY: read "is it used?", then insert. Two requests can both read "not used"."""

@@ -1209,3 +1209,87 @@ out: {out}
     assert!(invariant(db, "SELECT count(*) = 0 FROM redemptions").await);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A request that needs data an earlier recorded request made (D-142): the
+/// recording creates coupon NEW1, then redeems it. The attack must rebuild
+/// the data `/redeem` saw (replay the create first); from the start data
+/// alone, NEW1 does not exist and no race can show.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_replays_the_earlier_requests_a_candidate_depends_on() {
+    let db = "vulnshop_test_run_prefix";
+    fresh_db(db).await;
+    let dir = std::env::temp_dir().join(format!("interleave-run-prefix-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make temp dir");
+    let driver = dir.join("drive.py");
+    std::fs::write(
+        &driver,
+        "import os, urllib.request\n\
+         base = os.environ['INTERLEAVE_URL']\n\
+         for path in ['/coupons?code=NEW1', '/redeem?code=NEW1']:\n\
+         \x20   urllib.request.urlopen(urllib.request.Request(base + path, data=b'', method='POST'))\n",
+    )
+    .expect("write the driver");
+    let pg = upstream();
+    let python = python();
+    let (app_port, proxy_port, recorder_port) = (free_port(), free_port(), free_port());
+    let text = format!(
+        "version: 1
+database: postgresql://postgres@{pg}/{db}
+app:
+  command: {python} -m uvicorn --app-dir {APP_DIR} app:app --port {app_port}
+  address: 127.0.0.1:{app_port}
+record: {python} {driver}
+invariants:
+  - \"SELECT count(*) <= 1 FROM redemptions WHERE code = 'NEW1'\"
+proxy: 127.0.0.1:{proxy_port}
+recorder: 127.0.0.1:{recorder_port}
+out: {out}
+",
+        driver = driver.display(),
+        out = dir.display()
+    );
+    let config = dir.join("interleave.yaml");
+    std::fs::write(&config, &text).expect("write the settings");
+    let run = Command::new(env!("CARGO_BIN_EXE_interleave"))
+        .arg("run")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(120), run)
+        .await
+        .expect("run finished in time")
+        .expect("run ran");
+    let output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "{output}");
+    let json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("report.json")).expect("read report.json"),
+    )
+    .expect("report.json is JSON");
+    let got: Vec<_> = verdicts(&json)
+        .into_iter()
+        .map(|(e, v, _)| (e, v))
+        .collect();
+    assert_eq!(
+        got,
+        [("/redeem".to_string(), "race".to_string())],
+        "{output}"
+    );
+    // The start data is back: NEW1 is gone again, and so are both copies.
+    assert!(invariant(db, "SELECT count(*) = 0 FROM coupons WHERE code = 'NEW1'").await);
+    assert!(
+        !invariant(
+            db,
+            "SELECT count(*) > 0 FROM pg_namespace WHERE nspname LIKE 'interleave_snapshot%'"
+        )
+        .await
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

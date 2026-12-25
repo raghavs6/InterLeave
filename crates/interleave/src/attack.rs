@@ -34,6 +34,8 @@ pub struct AttackConfig {
     pub answer_timeout: Duration,
     /// The gate's hard timeout, for the report's words.
     pub hold_timeout: Duration,
+    /// How long a reset waits for the app's locks.
+    pub reset_timeout: Duration,
 }
 
 /// Wait until something accepts TCP connections at `app`, for at most `wait`.
@@ -66,6 +68,7 @@ pub async fn run(
 ) -> Result<Report, String> {
     let client: AppClient = Client::builder(TokioExecutor::new()).build_http();
     let mut judged = Vec::new();
+    let mut before = Before::default();
     for (i, candidate) in candidates.candidates.iter().enumerate() {
         let number = i + 1;
         if config.only.is_some_and(|only| only != number) {
@@ -95,11 +98,15 @@ pub async fn run(
             Ok(_) if !candidate.gateable => facts
                 .skipped("read and write are in one message; the gate cannot hold between them"),
             Ok((a, b)) => {
+                let first = a.id.min(b.id);
+                let data = before
+                    .data(first, &client, scenario, db, snapshot, config)
+                    .await?;
                 let ctx = Context {
                     client: &client,
                     scenario,
                     db,
-                    snapshot,
+                    snapshot: data,
                     config,
                 };
                 let copies = judge_one(&ctx, &facts, candidate, a, b, gate).await?;
@@ -111,6 +118,17 @@ pub async fn run(
                             pair: Some((s.id, s.path.as_str())),
                             ..facts
                         };
+                        let first = a.id.min(s.id);
+                        let data = before
+                            .data(first, &client, scenario, db, snapshot, config)
+                            .await?;
+                        let ctx = Context {
+                            client: &client,
+                            scenario,
+                            db,
+                            snapshot: data,
+                            config,
+                        };
                         let pair = judge_one(&ctx, &facts, candidate, a, s, gate).await?;
                         better(copies, pair)
                     }
@@ -120,7 +138,62 @@ pub async fn run(
         };
         judged.push(one);
     }
+    if let Some((_, prefix)) = before.saved.take() {
+        prefix.remove(db).await?;
+    }
     Ok(Report::new(judged))
+}
+
+/// The data each request saw when it was recorded (D-142): the start data,
+/// plus what the requests recorded before it did (a sign-up before a
+/// login, an article before a comment on it). Rebuilt by replaying those
+/// requests in order, one at a time, then saved, so the runs of every
+/// candidate of the same request reuse it.
+#[derive(Default)]
+struct Before {
+    /// The id of the first request of the pair, and the data before it.
+    saved: Option<(u64, Snapshot)>,
+}
+
+impl Before {
+    async fn data<'a>(
+        &'a mut self,
+        first: u64,
+        client: &AppClient,
+        scenario: &Scenario,
+        db: &Db,
+        start: &'a Snapshot,
+        config: &AttackConfig,
+    ) -> Result<&'a Snapshot, String> {
+        let earlier: Vec<&scenario::Request> =
+            scenario.requests.iter().filter(|r| r.id < first).collect();
+        if earlier.is_empty() {
+            return Ok(start);
+        }
+        if self.saved.as_ref().is_none_or(|(id, _)| *id != first) {
+            start.restore(db).await?;
+            let mut failed = Vec::new();
+            for r in &earlier {
+                match send(client, r, config, Duration::ZERO).await {
+                    Ok(status) if status < 500 => {}
+                    Ok(status) => failed.push(format!("{} {} ({status})", r.method, r.path)),
+                    Err(e) => failed.push(format!("{} {} ({e})", r.method, r.path)),
+                }
+            }
+            if !failed.is_empty() {
+                eprintln!(
+                    "interleave: replaying the requests before request {first}, these failed: {}",
+                    failed.join(", ")
+                );
+            }
+            let prefix = Snapshot::take_prefix(db, config.reset_timeout).await?;
+            self.saved = Some((first, prefix));
+        }
+        match &self.saved {
+            Some((_, prefix)) => Ok(prefix),
+            None => Ok(start),
+        }
+    }
 }
 
 /// Requests A and B for a candidate (D-131). A is the candidate's request;

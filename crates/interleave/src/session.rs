@@ -186,6 +186,7 @@ pub async fn attack(
         spread: Duration::from_millis(args.spread_ms),
         answer_timeout: args.answer_timeout,
         hold_timeout: args.hold_timeout,
+        reset_timeout: args.reset_timeout,
     };
     // Snapshot after the app is up: an app may write at start (migrations, seeds).
     let setup = async {

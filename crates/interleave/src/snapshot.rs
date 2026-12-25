@@ -13,6 +13,9 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 /// The schema that holds the copy of the start data.
 const SCHEMA: &str = "interleave_snapshot";
+/// The schema that holds the data a candidate saw when it was recorded: the
+/// start data plus the requests recorded before it (D-142).
+const PREFIX_SCHEMA: &str = "interleave_snapshot_prefix";
 
 /// Every table InterLeave saves and compares: ordinary and partitioned
 /// tables in user schemas (a partition is saved through its parent). For each
@@ -41,7 +44,7 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
 LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
 WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition
-  AND n.nspname NOT IN ('information_schema', 'interleave_snapshot')
+  AND n.nspname NOT IN ('information_schema', 'interleave_snapshot', 'interleave_snapshot_prefix')
   AND n.nspname NOT LIKE 'pg\\_%'
 GROUP BY n.nspname, c.relname, c.relkind
 ORDER BY 1";
@@ -55,7 +58,7 @@ SELECT format('SELECT setval(%L, %s, %s);',
               coalesce(last_value, start_value),
               CASE WHEN last_value IS NULL THEN 'false' ELSE 'true' END)
 FROM pg_sequences
-WHERE schemaname NOT IN ('information_schema', 'interleave_snapshot')
+WHERE schemaname NOT IN ('information_schema', 'interleave_snapshot', 'interleave_snapshot_prefix')
   AND schemaname NOT LIKE 'pg\\_%'
 ORDER BY schemaname, sequencename";
 
@@ -131,6 +134,8 @@ impl Table {
 /// The start data, saved in the database. Made once per attack.
 #[derive(Debug)]
 pub struct Snapshot {
+    /// The schema that holds the copy.
+    schema: &'static str,
     tables: Vec<Table>,
     /// The whole reset, as one simple Query: Postgres runs it as one
     /// transaction, so a failed reset changes nothing.
@@ -158,6 +163,20 @@ impl Snapshot {
     /// that stopped early is replaced. `lock_timeout` bounds each reset's
     /// wait for the app's locks.
     pub async fn take(db: &Db, lock_timeout: Duration) -> Result<Snapshot, String> {
+        Snapshot::take_in(db, lock_timeout, SCHEMA).await
+    }
+
+    /// Save the data as it is now in the prefix schema, next to the start
+    /// data (D-142). A second call replaces the first.
+    pub async fn take_prefix(db: &Db, lock_timeout: Duration) -> Result<Snapshot, String> {
+        Snapshot::take_in(db, lock_timeout, PREFIX_SCHEMA).await
+    }
+
+    async fn take_in(
+        db: &Db,
+        lock_timeout: Duration,
+        schema: &'static str,
+    ) -> Result<Snapshot, String> {
         // A restore turns off foreign keys and triggers for its own
         // transaction. Check now that this login may, not at the first reset.
         // A Query with two statements runs as one transaction, so nothing stays set.
@@ -188,7 +207,7 @@ impl Snapshot {
                 unstable: r.get(6),
             })
             .collect();
-        let mut save = format!("DROP SCHEMA IF EXISTS {SCHEMA} CASCADE; CREATE SCHEMA {SCHEMA};");
+        let mut save = format!("DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};");
         let mut restore = format!(
             "SET LOCAL session_replication_role = replica; SET LOCAL lock_timeout = {};",
             lock_timeout.as_millis().max(1)
@@ -200,7 +219,7 @@ impl Snapshot {
         for (i, t) in tables.iter().enumerate() {
             let columns = t.insertable();
             save += &format!(
-                "CREATE TABLE {SCHEMA}.t{i} AS SELECT {columns} FROM {};",
+                "CREATE TABLE {schema}.t{i} AS SELECT {columns} FROM {};",
                 t.source
             );
             // A table with no columns takes no column list.
@@ -210,7 +229,7 @@ impl Snapshot {
                 format!("({columns}) ")
             };
             restore += &format!(
-                "INSERT INTO {} {list}OVERRIDING SYSTEM VALUE SELECT * FROM {SCHEMA}.t{i};",
+                "INSERT INTO {} {list}OVERRIDING SYSTEM VALUE SELECT * FROM {schema}.t{i};",
                 t.name
             );
         }
@@ -226,7 +245,11 @@ impl Snapshot {
             .simple_query(&save)
             .await
             .map_err(|e| format!("cannot save the start data: {}", db_error(&e)))?;
-        Ok(Snapshot { tables, restore })
+        Ok(Snapshot {
+            schema,
+            tables,
+            restore,
+        })
     }
 
     /// Put the start data back, in one transaction.
@@ -238,12 +261,18 @@ impl Snapshot {
             .map_err(|e| format!("cannot reset the data: {}", db_error(&e)))
     }
 
-    /// Remove the saved copy. Call after the last restore.
+    /// Remove the saved copy. Call after the last restore. Removing the
+    /// start data also removes a prefix copy that an early stop left behind.
     pub async fn remove(&self, db: &Db) -> Result<(), String> {
+        let schemas = if self.schema == SCHEMA {
+            format!("{SCHEMA}, {PREFIX_SCHEMA}")
+        } else {
+            self.schema.to_string()
+        };
         db.client
-            .batch_execute(&format!("DROP SCHEMA IF EXISTS {SCHEMA} CASCADE"))
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS {schemas} CASCADE"))
             .await
-            .map_err(|e| format!("cannot drop {SCHEMA}: {}", db_error(&e)))
+            .map_err(|e| format!("cannot drop {schemas}: {}", db_error(&e)))
     }
 
     /// Read every saved table, all columns as text.
