@@ -17,7 +17,7 @@ use crate::analyze::{Candidate, Candidates};
 use crate::gate::{Gate, HoldPoint, Outcome};
 use crate::scenario::{self, Scenario};
 use crate::snapshot::{Db, Snapshot};
-use crate::verdict::{self, Answer, Facts, Judged, Report, Run};
+use crate::verdict::{self, Answer, Facts, Judged, Report, Run, Verdict};
 
 type AppClient = Client<HttpConnector, Full<Bytes>>;
 
@@ -102,7 +102,20 @@ pub async fn run(
                     snapshot,
                     config,
                 };
-                judge_one(&ctx, &facts, candidate, a, b, gate).await?
+                let copies = judge_one(&ctx, &facts, candidate, a, b, gate).await?;
+                // Two copies of one request could not race: try a request of
+                // the same route with other values, if one was recorded (D-139).
+                match sibling(scenario, a) {
+                    Some(s) if a.id == b.id && copies.verdict != Verdict::Race => {
+                        let facts = Facts {
+                            pair: Some((s.id, s.path.as_str())),
+                            ..facts
+                        };
+                        let pair = judge_one(&ctx, &facts, candidate, a, s, gate).await?;
+                        better(copies, pair)
+                    }
+                    _ => copies,
+                }
             }
         };
         judged.push(one);
@@ -136,6 +149,64 @@ fn pick_pair<'a>(
         })?,
     };
     Ok((a, b))
+}
+
+/// The route of a path: no query, and each segment with a digit in it
+/// (an id like `42` or `cart_01J9`) is `*`. `/carts/cart_1/complete?x=1`
+/// becomes `/carts/*/complete`.
+fn route(path: &str) -> String {
+    let path = path.split('?').next().unwrap_or_default();
+    path.split('/')
+        .map(|seg| {
+            if seg.bytes().any(|b| b.is_ascii_digit()) {
+                "*"
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Another recorded request to pair with `a` when no pair is named (D-139):
+/// the first one with the same method and route but another path or body,
+/// such as `/oncall/leave?doctor=2` for `/oncall/leave?doctor=1`, or the
+/// checkout of another cart. Two copies of one request cannot race when the
+/// app locks the request itself, or when the bug needs two rows.
+fn sibling<'a>(scenario: &'a Scenario, a: &scenario::Request) -> Option<&'a scenario::Request> {
+    let a_route = route(&a.path);
+    scenario.requests.iter().find(|r| {
+        r.id != a.id
+            && r.method == a.method
+            && (r.path != a.path || r.body != a.body)
+            && route(&r.path) == a_route
+    })
+}
+
+/// Of two copies and an automatic pair (D-139), the result to report: a
+/// race first, then a safe verdict (the bad order was forced and the data
+/// was fine), else the copies. The other result becomes a note.
+fn better(copies: Judged, pair: Judged) -> Judged {
+    let pick_pair = pair.verdict == Verdict::Race
+        || (copies.verdict != Verdict::Safe && pair.verdict == Verdict::Safe);
+    let ms = copies.ms + pair.ms;
+    let (mut kept, other, what) = if pick_pair {
+        (pair, copies, "two copies of the request".to_string())
+    } else {
+        let what = format!(
+            "with request {} ({})",
+            pair.pair_with.unwrap_or_default(),
+            pair.pair_path.as_deref().unwrap_or_default()
+        );
+        (copies, pair, what)
+    };
+    kept.notes.push(format!(
+        "also tried {what}: {}: {}",
+        verdict::label(other.verdict),
+        other.why
+    ));
+    kept.ms = ms;
+    kept
 }
 
 struct Context<'a> {
@@ -260,4 +331,53 @@ async fn send(
     tokio::time::timeout(config.answer_timeout, answer)
         .await
         .unwrap_or_else(|_| Err(format!("no answer within {:?}", config.answer_timeout)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(id: u64, method: &str, path: &str, body: &str) -> scenario::Request {
+        scenario::Request {
+            id,
+            method: method.into(),
+            path: path.into(),
+            headers: Vec::new(),
+            body: body.into(),
+            body_hex: false,
+            status: 200,
+            pair_with: None,
+        }
+    }
+
+    #[test]
+    fn a_route_drops_the_query_and_the_ids() {
+        assert_eq!(route("/oncall/leave?doctor=1"), "/oncall/leave");
+        assert_eq!(
+            route("/store/carts/cart_01JXYZ/complete"),
+            "/store/carts/*/complete"
+        );
+        assert_eq!(route("/users/42/orders/7"), "/users/*/orders/*");
+        assert_eq!(route("/redeem_safe?code=SAFE10"), "/redeem_safe");
+    }
+
+    #[test]
+    fn a_sibling_has_the_same_route_and_other_values() {
+        let mut scenario = Scenario::new("127.0.0.1:8000".into());
+        scenario.requests = vec![
+            request(1, "POST", "/oncall/leave?doctor=1", ""),
+            request(2, "POST", "/oncall/leave_safe?doctor=3", ""),
+            request(3, "GET", "/oncall/leave?doctor=2", ""),
+            request(4, "POST", "/oncall/leave?doctor=1", ""),
+            request(5, "POST", "/oncall/leave?doctor=2", ""),
+            request(6, "POST", "/redeem", r#"{"code":"A"}"#),
+            request(7, "POST", "/redeem", r#"{"code":"B"}"#),
+        ];
+        let find = |id: u64| sibling(&scenario, &scenario.requests[id as usize - 1]).map(|r| r.id);
+        // Not 2 (another route), not 3 (another method), not 4 (the same request again).
+        assert_eq!(find(1), Some(5));
+        assert_eq!(find(2), None);
+        // The same path with another body counts.
+        assert_eq!(find(6), Some(7));
+    }
 }

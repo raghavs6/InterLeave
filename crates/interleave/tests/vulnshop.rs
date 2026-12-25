@@ -1047,3 +1047,114 @@ async fn hand_named_pairs_find_write_skew() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Phase 8, the whole tool in one command (D-135..D-139): `interleave run`
+/// with vulnshop's own `interleave.yaml` (only ports, paths and the database
+/// changed for the test). It starts the app itself, records with
+/// `record_demo.py`, analyzes and attacks. Every planted bug is a race,
+/// including the write skew, which needs no hand-named pair: the recording
+/// has both doctors, and the attack pairs them by route. Every safe twin is
+/// safe, the exit code is 1, and the data is back at its start state.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_finds_every_planted_bug_from_the_example_settings() {
+    let db = "vulnshop_test_run";
+    fresh_db(db).await;
+    let dir = std::env::temp_dir().join(format!("interleave-run-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make temp dir");
+    let example = std::fs::read_to_string(format!("{APP_DIR}/interleave.yaml"))
+        .expect("read the example settings");
+    let pg = upstream();
+    let python = python();
+    let (app_port, proxy_port, recorder_port) = (free_port(), free_port(), free_port());
+    let mut text = String::new();
+    for line in example.lines() {
+        let line = if line.starts_with("database:") {
+            format!("database: postgresql://postgres@{pg}/{db}")
+        } else if line.trim_start().starts_with("command:") {
+            format!("  command: {python} -m uvicorn --app-dir {APP_DIR} app:app --port {app_port}")
+        } else if line.trim_start().starts_with("address:") {
+            format!("  address: 127.0.0.1:{app_port}")
+        } else if line.starts_with("record:") {
+            format!("record: {python} {APP_DIR}/record_demo.py")
+        } else {
+            line.to_string()
+        };
+        text += &line;
+        text.push('\n');
+    }
+    text += &format!(
+        "proxy: 127.0.0.1:{proxy_port}\nrecorder: 127.0.0.1:{recorder_port}\nout: {}\n",
+        dir.display()
+    );
+    let config = dir.join("interleave.yaml");
+    std::fs::write(&config, &text).expect("write the settings");
+
+    let run = Command::new(env!("CARGO_BIN_EXE_interleave"))
+        .arg("run")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(180), run)
+        .await
+        .expect("run finished within 180 s")
+        .expect("run ran");
+    let output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "a race bug exits 1\n{output}");
+    let json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("report.json")).expect("read report.json"),
+    )
+    .expect("report.json is JSON");
+    let got: Vec<_> = verdicts(&json)
+        .into_iter()
+        .map(|(e, v, _)| (e, v))
+        .collect();
+    let want: Vec<_> = [
+        ("/redeem", "race"),
+        ("/redeem_safe", "safe"),
+        ("/buy", "race"),
+        ("/buy_safe", "safe"),
+        ("/transfer", "race"),
+        ("/oncall/leave", "race"),
+        ("/oncall/leave_safe", "safe"),
+    ]
+    .iter()
+    .map(|(e, v)| (e.to_string(), v.to_string()))
+    .collect();
+    assert_eq!(got, want, "{output}");
+    assert_eq!(
+        json["findings"].as_array().map(Vec::len),
+        Some(4),
+        "{output}"
+    );
+    // The data is back, the saved copy is gone, and the app was stopped.
+    assert!(invariant(db, "SELECT count(*) = 0 FROM redemptions").await);
+    assert!(
+        invariant(
+            db,
+            "SELECT count(*) = 2 FROM doctors WHERE shift = 'racy' AND on_call"
+        )
+        .await
+    );
+    assert!(
+        !invariant(
+            db,
+            "SELECT count(*) > 0 FROM pg_namespace WHERE nspname = 'interleave_snapshot'"
+        )
+        .await
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", app_port))
+            .await
+            .is_err(),
+        "the app was stopped"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

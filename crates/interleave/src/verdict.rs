@@ -622,7 +622,7 @@ pub fn gate_line(outcome: &Outcome, hold_timeout: Duration) -> String {
     }
 }
 
-fn label(verdict: Verdict) -> &'static str {
+pub fn label(verdict: Verdict) -> &'static str {
     match verdict {
         Verdict::Race => "RACE BUG",
         Verdict::Safe => "safe",
