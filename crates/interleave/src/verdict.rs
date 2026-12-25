@@ -131,7 +131,7 @@ pub fn findings(candidates: &[Judged]) -> Vec<Finding> {
     for c in candidates.iter().filter(|c| c.verdict == Verdict::Race) {
         let i = match out
             .iter()
-            .position(|f| f.request == c.request && f.pair_with == c.pair_with)
+            .position(|f| same_pair((f.request, f.pair_with), (c.request, c.pair_with)))
         {
             Some(i) => i,
             None => {
@@ -176,6 +176,15 @@ pub fn findings(candidates: &[Judged]) -> Vec<Finding> {
         }
     }
     out
+}
+
+/// A pair is a set: A with B is B with A (pair_with may be on either side).
+fn same_pair(x: (u64, Option<u64>), y: (u64, Option<u64>)) -> bool {
+    let key = |(a, b): (u64, Option<u64>)| {
+        let b = b.unwrap_or(a);
+        (a.min(b), a.max(b))
+    };
+    key(x) == key(y)
 }
 
 fn add(list: &mut Vec<String>, item: &str) {
@@ -1227,5 +1236,35 @@ mod tests {
             "{text}"
         );
         assert!(markdown(&report).contains("### Bug 1: POST /redeem?code=SAVE10"));
+    }
+
+    /// Found by the attack on the diff: `pair_with` written on both requests
+    /// (3 -> 6 and 6 -> 3) is one pair, so one bug must be one finding.
+    #[test]
+    fn a_pair_named_from_both_sides_is_one_finding() {
+        let one = state(&[("1", "SAVE10", "x")]);
+        let two = state(&[("1", "SAVE10", "x"), ("2", "SAVE10", "x")]);
+        let race = |number: usize, request: u64, pair: u64| {
+            let facts = Facts {
+                number,
+                request,
+                pair: Some((pair, "/other")),
+                ..FACTS
+            };
+            judge(
+                &facts,
+                &[],
+                &[
+                    run([200, 409], one.clone(), &[]),
+                    run([200, 409], one.clone(), &[]),
+                ],
+                &run([200, 200], two.clone(), &[]),
+                &released(Release::SecondCopy),
+                Duration::from_secs(3),
+            )
+        };
+        let report = Report::new(vec![race(1, 3, 6), race(2, 6, 3)]);
+        assert_eq!(report.races(), 1, "{:?}", report.findings);
+        assert_eq!(report.findings[0].candidates, [1, 2]);
     }
 }

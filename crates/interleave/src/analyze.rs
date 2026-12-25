@@ -310,7 +310,7 @@ pub fn load_candidates(path: &Path) -> io::Result<Candidates> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "{}: version {} (this build reads {VERSION})",
+                "{}: version {} (this build reads {VERSION}); run interleave analyze again",
                 path.display(),
                 found.version
             ),

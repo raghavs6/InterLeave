@@ -24,8 +24,21 @@ If your code is safe (for example it uses `SELECT ... FOR UPDATE`), request B wa
 
 1. **record**: InterLeave sits in front of your app and your database. It lets your requests through one at a time and tags each SQL statement with the request that sent it.
 2. **analyze**: It finds each request that reads a table and later writes the same table. These are the suspects.
-3. **attack**: It sends two copies of each suspect at once. The gate holds copy A just before its write until copy B has read. The gate always lets go: when B reaches the same write, when B waits on A's lock, or after a timeout. So a test never hangs.
+3. **attack**: It sends two copies of each suspect at once (or two different requests, if you pair them by hand: see below). The gate holds copy A just before its write until copy B has read. The gate always lets go: when B reaches the same write, when B waits on A's lock, or after a timeout. So a test never hangs.
 4. **verdict**: For each suspect, it resets the data, runs the two copies one after the other, then together through the gate, and compares. It says "race bug" only with proof: an invariant broke, or the data differs from one after the other. The report names the endpoint, the read, the write and a likely fix, and the exit code is 1.
+
+## Pairing two different requests
+
+Two copies of one request cannot find every bug. Some apps lock the request itself (Medusa locks a cart while it checks out), and some bugs need two different rows (two doctors who both leave the on-call rota). Then name the pair by hand in `scenario.yaml`: record both requests, and add `pair_with` to one of them.
+
+```yaml
+- id: 3
+  pair_with: 6        # in the attack, request 6 is copy B
+  method: POST
+  path: /store/carts/cart_1/complete
+```
+
+For a pair, InterLeave runs A then B two times and B then A two times, because the two orders can end differently (cart 1 or cart 2 gets the order). It says "race bug" only if the gated run matches neither order. One bug can show up under many suspects of the same request, so the report groups them into one finding.
 
 ## Research
 
