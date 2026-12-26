@@ -54,8 +54,7 @@ impl Request {
     /// For a GraphQL request, the operation it runs: the root field names of
     /// its query, such as `checkoutComplete` (D-152). Every GraphQL request
     /// goes to one URL, so this is what tells two of them apart. `None` if
-    /// the body is not a JSON object with a `query` string that reads as a
-    /// GraphQL document.
+    /// it is not GraphQL or the reader cannot follow it (see [`Self::graphql`]).
     pub fn operation(&self) -> Option<String> {
         match self.graphql() {
             Graphql::Operation(op) => Some(op),
@@ -63,23 +62,59 @@ impl Request {
         }
     }
 
-    /// What the body says about GraphQL: not GraphQL, a document this
-    /// reader could not follow, or the operation it runs.
+    /// What the request says about GraphQL: not GraphQL, a document this
+    /// reader could not follow, or the operation it runs. It reads the three
+    /// ways a client sends GraphQL: a JSON body `{"query": ...}`, a raw body
+    /// with `Content-Type: application/graphql`, and `?query=` in the URL.
     pub fn graphql(&self) -> Graphql {
-        let Ok(bytes) = self.body_bytes() else {
+        let bytes = self.body_bytes().unwrap_or_default();
+        if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if let Some(query) = body.get("query").and_then(|q| q.as_str()) {
+                let name = body
+                    .get("operationName")
+                    .and_then(|n| n.as_str())
+                    .filter(|n| !n.is_empty());
+                return root_fields(query, name);
+            }
+            // A batch runs several operations, so it has no one operation.
+            let batch = body.as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|i| i.get("query").is_some_and(|q| q.is_string()))
+            });
+            if batch {
+                return Graphql::Unread;
+            }
+        }
+        let raw = self.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-type")
+                && value
+                    .to_ascii_lowercase()
+                    .starts_with("application/graphql")
+        });
+        if raw {
+            return match std::str::from_utf8(&bytes) {
+                Ok(query) => root_fields(query, None),
+                Err(_) => Graphql::Unread,
+            };
+        }
+        let Some((_, params)) = self.path.split_once('?') else {
             return Graphql::No;
         };
-        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            return Graphql::No;
-        };
-        let Some(query) = body.get("query").and_then(|q| q.as_str()) else {
-            return Graphql::No;
-        };
-        let name = body
-            .get("operationName")
-            .and_then(|n| n.as_str())
-            .filter(|n| !n.is_empty());
-        root_fields(query, name)
+        let mut query = None;
+        let mut name = None;
+        for pair in params.split('&') {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            match key {
+                "query" => query = url_decode(value),
+                "operationName" => name = url_decode(value).filter(|n| !n.is_empty()),
+                _ => {}
+            }
+        }
+        match query {
+            Some(query) => root_fields(&query, name.as_deref()),
+            None => Graphql::No,
+        }
     }
 
     /// The path, and the GraphQL operation if there is one, for reports:
@@ -98,8 +133,9 @@ pub enum Graphql {
     /// Not a GraphQL request (no `query` string, or text that does not
     /// start like a GraphQL document, such as a search query).
     No,
-    /// A GraphQL document this reader could not follow: broken, or nested
-    /// deeper than it reads. Its operation is unknown.
+    /// A GraphQL document this reader could not follow: broken, nested
+    /// deeper than it reads, a batch, or several operations with none
+    /// named. Its operation is unknown.
     Unread,
     /// The root fields of the operation it runs, joined by `+`.
     Operation(String),
@@ -277,6 +313,28 @@ impl Doc<'_> {
     }
 }
 
+/// Decodes one URL query value: `+` is a space and `%XX` is a byte.
+/// `None` if a `%` is not followed by two hex digits or the result is
+/// not UTF-8.
+fn url_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 2;
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
 /// The root fields of the operation named `name`, or of the first
 /// operation, with aliases dropped and fragments followed.
 fn root_fields(query: &str, name: Option<&str>) -> Graphql {
@@ -322,9 +380,12 @@ fn root_fields(query: &str, name: Option<&str>) -> Graphql {
     if operations.is_empty() && fragments.is_empty() {
         return Graphql::No;
     }
+    // With several operations, the client must name one; else the server
+    // refuses the request.
     let chosen = match name {
         Some(n) => operations.iter().find(|(o, _)| o.as_deref() == Some(n)),
-        None => operations.first(),
+        None if operations.len() == 1 => operations.first(),
+        None => None,
     };
     let Some((_, items)) = chosen else {
         return Graphql::Unread;
@@ -335,7 +396,7 @@ fn root_fields(query: &str, name: Option<&str>) -> Graphql {
         .collect();
     let mut acc = Expanded::default();
     expand(items, &by_name, &mut acc);
-    if acc.fields.is_empty() {
+    if acc.fields.is_empty() || acc.missing_fragment {
         return Graphql::Unread;
     }
     Graphql::Operation(acc.fields.join("+"))
@@ -347,6 +408,8 @@ struct Expanded<'a> {
     fields: Vec<&'a str>,
     seen_fields: HashSet<&'a str>,
     seen_fragments: HashSet<&'a str>,
+    /// A spread named a fragment the document does not define.
+    missing_fragment: bool,
 }
 
 /// Adds the field names of `items` that are not collected yet, following
@@ -371,8 +434,9 @@ fn expand<'a>(items: &'a [Item], fragments: &HashMap<&'a str, &'a [Item]>, acc: 
                 if !acc.seen_fragments.insert(name) {
                     continue;
                 }
-                if let Some(inner) = fragments.get(name.as_str()) {
-                    stack.push(inner.iter());
+                match fragments.get(name.as_str()) {
+                    Some(inner) => stack.push(inner.iter()),
+                    None => acc.missing_fragment = true,
                 }
             }
         }
@@ -672,6 +736,48 @@ mod tests {
         );
         // A search query is not GraphQL.
         assert_eq!(op(r#"{"query":"title:{alpha TO omega}"}"#), None);
+        // Several operations and no operationName: the server refuses it,
+        // so the operation is unknown.
+        let g = |body: &str| with_body(body).graphql();
+        assert_eq!(
+            g(r#"{"query":"mutation A { first } mutation B { second }"}"#),
+            Graphql::Unread
+        );
+        // A spread of a fragment that is not defined: the document is broken.
+        assert_eq!(
+            g(r#"{"query":"mutation { checkoutComplete ...Missing }"}"#),
+            Graphql::Unread
+        );
+    }
+
+    #[test]
+    fn the_operation_is_read_from_every_graphql_transport() {
+        // GET with the query in the URL, percent-encoded or with `+` for a space.
+        let mut get = with_body("");
+        get.method = "GET".into();
+        get.path = "/graphql/?query=%7B%20shop%20%7B%20name%20%7D%20%7D".into();
+        assert_eq!(get.graphql(), Graphql::Operation("shop".into()));
+        get.path = "/graphql/?operationName=B&query=query+A+{+first+}+query+B+{+second+}".into();
+        assert_eq!(get.graphql(), Graphql::Operation("second".into()));
+        // A REST search parameter is not GraphQL.
+        get.path = "/products?query=red+shoes".into();
+        assert_eq!(get.graphql(), Graphql::No);
+        // A raw `application/graphql` body.
+        let mut raw = with_body("mutation { checkoutComplete { order { id } } }");
+        raw.headers = vec![(
+            "Content-Type".into(),
+            "application/graphql; charset=utf-8".into(),
+        )];
+        assert_eq!(raw.graphql(), Graphql::Operation("checkoutComplete".into()));
+        // The same text without that header is not read as GraphQL.
+        raw.headers.clear();
+        assert_eq!(raw.graphql(), Graphql::No);
+        // A batch of operations has no one operation.
+        assert_eq!(
+            with_body(r#"[{"query":"{ shop { name } }"},{"query":"{ me { id } }"}]"#).graphql(),
+            Graphql::Unread
+        );
+        assert_eq!(with_body("[1, 2]").graphql(), Graphql::No);
     }
 
     #[test]
