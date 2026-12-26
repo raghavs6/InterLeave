@@ -89,7 +89,7 @@ InterLeave changes your data on purpose, many times. These guards keep that away
 
 ## Pairing two different requests
 
-Two copies of one request cannot find every bug. Some apps lock the request itself (Medusa locks a cart while it checks out), and some bugs need two different rows (two doctors who both leave the on-call rota). So record both requests: if two copies are not a race, InterLeave also pairs the request with another recorded request of the same route (same method and path, other ids or values), such as `/oncall/leave?doctor=1` with `/oncall/leave?doctor=2`.
+Two copies of one request cannot find every bug. Some apps lock the request itself (Medusa locks a cart while it checks out), and some bugs need two different rows (two doctors who both leave the on-call rota). So record both requests: if two copies are not a race, InterLeave also pairs the request with another recorded request of the same route (same method and path, other ids or values), such as `/oncall/leave?doctor=1` with `/oncall/leave?doctor=2`. For GraphQL, where every request goes to one URL, the pair must also run the same operation (the root field of the query, such as `checkoutComplete`), and reports name it: `POST /graphql/ checkoutComplete`.
 
 You can also name the pair by hand in `scenario.yaml` (with `interleave attack`): add `pair_with` to one of the two requests.
 
