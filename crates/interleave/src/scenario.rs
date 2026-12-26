@@ -334,7 +334,7 @@ fn root_fields(query: &str, name: Option<&str>) -> Graphql {
         .map(|(f, items)| (f.as_str(), items.as_slice()))
         .collect();
     let mut acc = Expanded::default();
-    expand(items, &by_name, 0, &mut acc);
+    expand(items, &by_name, &mut acc);
     if acc.fields.is_empty() {
         return Graphql::Unread;
     }
@@ -350,16 +350,17 @@ struct Expanded<'a> {
 }
 
 /// Adds the field names of `items` that are not collected yet, following
-/// fragment spreads. Each fragment is followed once, so a fragment that
-/// spreads itself, or one spread many times, costs no more. A chain of
-/// fragments deeper than [`MAX_NESTING`] is not followed further.
-fn expand<'a>(
-    items: &'a [Item],
-    fragments: &HashMap<&'a str, &'a [Item]>,
-    depth: usize,
-    acc: &mut Expanded<'a>,
-) {
-    for item in items {
+/// fragment spreads in document order. Each fragment is followed once, so a
+/// fragment that spreads itself, or one spread many times, costs no more.
+/// It walks with its own stack, not recursion, so a long chain of fragments
+/// is followed to its end without risk to the thread's stack.
+fn expand<'a>(items: &'a [Item], fragments: &HashMap<&'a str, &'a [Item]>, acc: &mut Expanded<'a>) {
+    let mut stack = vec![items.iter()];
+    while let Some(top) = stack.last_mut() {
+        let Some(item) = top.next() else {
+            stack.pop();
+            continue;
+        };
         match item {
             Item::Field(f) => {
                 if acc.seen_fields.insert(f) {
@@ -367,11 +368,11 @@ fn expand<'a>(
                 }
             }
             Item::Fragment(name) => {
-                if depth >= MAX_NESTING || !acc.seen_fragments.insert(name) {
+                if !acc.seen_fragments.insert(name) {
                     continue;
                 }
                 if let Some(inner) = fragments.get(name.as_str()) {
-                    expand(inner, fragments, depth + 1, acc);
+                    stack.push(inner.iter());
                 }
             }
         }
@@ -723,6 +724,14 @@ mod tests {
             );
         }
         doc += " fragment F7 on Query { shop }";
+        let body = serde_json::json!({ "query": doc }).to_string();
+        assert_eq!(with_body(&body).operation().as_deref(), Some("shop"));
+        // A valid chain of 70 named fragments is followed to its end.
+        let mut doc = String::from("{ ...F0 }");
+        for k in 0..69 {
+            doc += &format!(" fragment F{k} on Query {{ ...F{} }}", k + 1);
+        }
+        doc += " fragment F69 on Query { shop }";
         let body = serde_json::json!({ "query": doc }).to_string();
         assert_eq!(with_body(&body).operation().as_deref(), Some("shop"));
         // 20,000 nested inline fragments must not overflow the stack.
