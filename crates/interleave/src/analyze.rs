@@ -72,6 +72,8 @@ pub struct Candidate {
     /// Every recorded request with the same SQL shape, this one first (D-107).
     pub same_shape: Vec<u64>,
     pub method: String,
+    /// The request's path, for people: with the GraphQL operation after it,
+    /// such as `/graphql/ checkoutComplete` (D-152).
     pub path: String,
     pub table: String,
     /// The hold point: the last read of `table` before the first write (D-110).
@@ -430,7 +432,8 @@ pub fn analyze(trace: &[TraceLine], scenario: &Scenario) -> Candidates {
                 request: *id,
                 same_shape: Vec::new(),
                 method: request.method.clone(),
-                path: request.path.clone(),
+                // With the GraphQL operation, if any (D-152).
+                path: request.label(),
                 table,
                 read,
                 write,

@@ -49,6 +49,124 @@ pub struct Request {
     pub pair_with: Option<u64>,
 }
 
+impl Request {
+    /// For a GraphQL request, the operation it runs: the root field names of
+    /// its query, such as `checkoutComplete` (D-152). Every GraphQL request
+    /// goes to one URL, so this is what tells two of them apart. `None` if
+    /// the body is not a JSON object with a `query` string.
+    pub fn operation(&self) -> Option<String> {
+        let body: serde_json::Value = serde_json::from_str(&self.body).ok()?;
+        let fields = root_fields(body.get("query")?.as_str()?);
+        (!fields.is_empty()).then(|| fields.join("+"))
+    }
+
+    /// The path, and the GraphQL operation if there is one, for reports:
+    /// `/graphql/ checkoutComplete`.
+    pub fn label(&self) -> String {
+        match self.operation() {
+            Some(op) => format!("{} {op}", self.path),
+            None => self.path.clone(),
+        }
+    }
+}
+
+/// The names of the root fields of the first operation in a GraphQL
+/// document (aliases are dropped). A small scan, not a full parser: it
+/// skips strings, comments and fragment definitions, and counts `{}` and
+/// `()` to know the depth.
+fn root_fields(query: &str) -> Vec<String> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut fields = Vec::new();
+    let (mut braces, mut parens, mut i) = (0usize, 0usize, 0usize);
+    // The words before the current top-level block, and whether that
+    // block is a fragment (skipped) or the operation.
+    let mut header = String::new();
+    let mut in_fragment = false;
+    let mut alias_next = false;
+    let mut after_spread = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '"' {
+            let block = chars[i..].starts_with(&['"', '"', '"']);
+            i += if block { 3 } else { 1 };
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if block && chars[i..].starts_with(&['"', '"', '"']) {
+                    i += 3;
+                    break;
+                }
+                if !block && chars[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            '(' => parens += 1,
+            ')' => parens = parens.saturating_sub(1),
+            '{' if parens == 0 => {
+                if braces == 0 {
+                    in_fragment = header.split_whitespace().next() == Some("fragment");
+                }
+                braces += 1;
+            }
+            '}' if parens == 0 => {
+                braces = braces.saturating_sub(1);
+                if braces == 0 {
+                    if !in_fragment && !fields.is_empty() {
+                        return fields;
+                    }
+                    header.clear();
+                }
+            }
+            '.' => after_spread = true,
+            ':' if braces == 1 && parens == 0 => alias_next = true,
+            _ if c.is_alphabetic() || c == '_' => {
+                let start = i;
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                let is_on = word == "on";
+                if braces == 0 {
+                    header.push_str(&word);
+                    header.push(' ');
+                } else if braces == 1 && parens == 0 && !in_fragment {
+                    if after_spread {
+                        // `...F` or `... on Mutation`: not a field.
+                    } else if alias_next {
+                        // `alias: field`: the field replaces the alias.
+                        fields.pop();
+                        fields.push(word);
+                    } else {
+                        fields.push(word);
+                    }
+                    alias_next = false;
+                }
+                after_spread = after_spread && is_on;
+                continue;
+            }
+            _ => {}
+        }
+        if !c.is_whitespace() && c != '.' {
+            after_spread = false;
+        }
+        i += 1;
+    }
+    if in_fragment { Vec::new() } else { fields }
+}
+
 fn is_false(value: &bool) -> bool {
     !value
 }
@@ -272,5 +390,55 @@ mod tests {
         assert_eq!(scenario.requests.len(), 10);
         assert_eq!(scenario.invariants.len(), 8);
         assert_eq!(scenario.requests[0].path, "/redeem?code=SAVE10");
+    }
+
+    fn with_body(body: &str) -> Request {
+        Request {
+            id: 1,
+            method: "POST".into(),
+            path: "/graphql/".into(),
+            headers: Vec::new(),
+            body: body.into(),
+            body_hex: false,
+            status: 200,
+            pair_with: None,
+        }
+    }
+
+    #[test]
+    fn the_operation_is_the_root_field_of_a_graphql_query() {
+        let op = |body: &str| with_body(body).operation();
+        let complete = r#"{"query":"mutation Complete($id: ID!){ checkoutComplete(id:$id){ order{ id } errors{ message } } }","operationName":"Complete"}"#;
+        assert_eq!(op(complete).as_deref(), Some("checkoutComplete"));
+        // A query with no keyword, an alias, and two root fields.
+        assert_eq!(
+            op(r#"{"query":"{ shop { name } }"}"#).as_deref(),
+            Some("shop")
+        );
+        assert_eq!(
+            op(r#"{"query":"mutation { t: tokenCreate(email: \"a{b\") { token } }"}"#).as_deref(),
+            Some("tokenCreate")
+        );
+        assert_eq!(
+            op(r#"{"query":"query { me { id } shop { name } }"}"#).as_deref(),
+            Some("me+shop")
+        );
+        // A fragment before the operation, and a comment.
+        let fragment = r#"{"query":"fragment F on Order { id }\n# note {\nmutation M($i: X = {a: 1}) { orderFulfill(order: $i) { ...F } }"}"#;
+        assert_eq!(op(fragment).as_deref(), Some("orderFulfill"));
+        // Not GraphQL.
+        assert_eq!(op(r#"{"code":"SAVE10"}"#), None);
+        assert_eq!(op("code=SAVE10"), None);
+        assert_eq!(op(""), None);
+    }
+
+    #[test]
+    fn a_label_names_the_graphql_operation() {
+        assert_eq!(
+            with_body(r#"{"query":"mutation { checkoutComplete(id: \"1\") { order { id } } }"}"#)
+                .label(),
+            "/graphql/ checkoutComplete"
+        );
+        assert_eq!(with_body(r#"{"code":"A"}"#).label(), "/graphql/");
     }
 }
