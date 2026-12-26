@@ -57,15 +57,29 @@ impl Request {
     /// the body is not a JSON object with a `query` string that reads as a
     /// GraphQL document.
     pub fn operation(&self) -> Option<String> {
-        let bytes = self.body_bytes().ok()?;
-        let body: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        let query = body.get("query")?.as_str()?;
+        match self.graphql() {
+            Graphql::Operation(op) => Some(op),
+            Graphql::No | Graphql::Unread => None,
+        }
+    }
+
+    /// What the body says about GraphQL: not GraphQL, a document this
+    /// reader could not follow, or the operation it runs.
+    pub fn graphql(&self) -> Graphql {
+        let Ok(bytes) = self.body_bytes() else {
+            return Graphql::No;
+        };
+        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return Graphql::No;
+        };
+        let Some(query) = body.get("query").and_then(|q| q.as_str()) else {
+            return Graphql::No;
+        };
         let name = body
             .get("operationName")
             .and_then(|n| n.as_str())
             .filter(|n| !n.is_empty());
-        let fields = root_fields(query, name);
-        (!fields.is_empty()).then(|| fields.join("+"))
+        root_fields(query, name)
     }
 
     /// The path, and the GraphQL operation if there is one, for reports:
@@ -76,6 +90,19 @@ impl Request {
             None => self.path.clone(),
         }
     }
+}
+
+/// What a request body says about GraphQL (D-152).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Graphql {
+    /// Not a GraphQL request (no `query` string, or text that does not
+    /// start like a GraphQL document, such as a search query).
+    No,
+    /// A GraphQL document this reader could not follow: broken, or nested
+    /// deeper than it reads. Its operation is unknown.
+    Unread,
+    /// The root fields of the operation it runs, joined by `+`.
+    Operation(String),
 }
 
 /// A piece of a GraphQL document, for [`root_fields`]. Strings, commas
@@ -250,54 +277,57 @@ impl Doc<'_> {
     }
 }
 
-/// The names of the root fields of the operation named `name`, or of the
-/// first operation, with aliases dropped and fragments followed. Empty if
-/// the text does not read as a GraphQL document, such as a search query.
-fn root_fields(query: &str, name: Option<&str>) -> Vec<String> {
+/// The root fields of the operation named `name`, or of the first
+/// operation, with aliases dropped and fragments followed.
+fn root_fields(query: &str, name: Option<&str>) -> Graphql {
     let t = tokens(query);
     let mut doc = Doc { t: &t, i: 0 };
     let mut operations: Vec<(Option<String>, Vec<Item>)> = Vec::new();
     let mut fragments: Vec<(String, Vec<Item>)> = Vec::new();
     while doc.peek().is_some() {
+        let first = operations.is_empty() && fragments.is_empty();
         if doc.at('{') {
             let Some(items) = doc.selection_set(0) else {
-                return Vec::new();
+                return Graphql::Unread;
             };
             operations.push((None, items));
             continue;
         }
-        let Some(keyword) = doc.name() else {
-            return Vec::new();
-        };
-        match keyword.as_str() {
-            "query" | "mutation" | "subscription" => {
+        let keyword = doc.name();
+        match keyword.as_deref() {
+            Some("query" | "mutation" | "subscription") => {
                 let op_name = doc.name();
                 doc.skip_group('(', ')');
                 doc.skip_directives();
                 let Some(items) = doc.selection_set(0) else {
-                    return Vec::new();
+                    return Graphql::Unread;
                 };
                 operations.push((op_name, items));
             }
-            "fragment" => {
+            Some("fragment") => {
                 let (Some(f), Some(_on), Some(_type)) = (doc.name(), doc.name(), doc.name()) else {
-                    return Vec::new();
+                    return Graphql::Unread;
                 };
                 doc.skip_directives();
                 let Some(items) = doc.selection_set(0) else {
-                    return Vec::new();
+                    return Graphql::Unread;
                 };
                 fragments.push((f, items));
             }
-            _ => return Vec::new(),
+            // Text that does not start like GraphQL is not GraphQL.
+            _ if first => return Graphql::No,
+            _ => return Graphql::Unread,
         }
+    }
+    if operations.is_empty() && fragments.is_empty() {
+        return Graphql::No;
     }
     let chosen = match name {
         Some(n) => operations.iter().find(|(o, _)| o.as_deref() == Some(n)),
         None => operations.first(),
     };
     let Some((_, items)) = chosen else {
-        return Vec::new();
+        return Graphql::Unread;
     };
     let by_name: HashMap<&str, &[Item]> = fragments
         .iter()
@@ -305,7 +335,10 @@ fn root_fields(query: &str, name: Option<&str>) -> Vec<String> {
         .collect();
     let mut acc = Expanded::default();
     expand(items, &by_name, 0, &mut acc);
-    acc.fields.into_iter().map(String::from).collect()
+    if acc.fields.is_empty() {
+        return Graphql::Unread;
+    }
+    Graphql::Operation(acc.fields.join("+"))
 }
 
 /// What [`expand`] has collected so far.
