@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::scenario::Scenario;
 
 /// The `candidates.json` format version. Bump it when a field changes meaning.
-pub const VERSION: u32 = 2;
+/// 3: `path` names the GraphQL operation too (D-152).
+pub const VERSION: u32 = 3;
 
 /// The fields of a `trace.jsonl` line that the analyzer uses (D-049, D-090).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

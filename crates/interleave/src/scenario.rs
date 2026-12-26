@@ -3,6 +3,7 @@
 //! The SQL of each request is not copied here. It stays in `trace.jsonl`, where
 //! each line's `request` field names the request that sent it (D-090).
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -93,7 +94,7 @@ fn tokens(query: &str) -> Vec<Token> {
     while i < chars.len() {
         let c = chars[i];
         if c == '#' {
-            while i < chars.len() && chars[i] != '\n' {
+            while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
                 i += 1;
             }
         } else if c == '"' {
@@ -122,7 +123,8 @@ fn tokens(query: &str) -> Vec<Token> {
             out.push(Token::Spread);
             i += 3;
         } else {
-            if !c.is_whitespace() && c != ',' {
+            // GraphQL ignores commas and a byte-order mark, like spaces.
+            if !c.is_whitespace() && c != ',' && c != '\u{feff}' {
                 out.push(Token::Punct(c));
             }
             i += 1;
@@ -130,6 +132,9 @@ fn tokens(query: &str) -> Vec<Token> {
     }
     out
 }
+
+/// Inline fragments nested deeper than this are not followed.
+const MAX_NESTING: usize = 64;
 
 /// A root selection: a field, or a spread of a named fragment.
 enum Item {
@@ -193,9 +198,11 @@ impl Doc<'_> {
         }
     }
 
-    /// The root items of the selection set that starts here.
-    fn selection_set(&mut self) -> Option<Vec<Item>> {
-        if !self.at('{') {
+    /// The root items of the selection set that starts here. `depth`
+    /// counts inline fragments around it; past [`MAX_NESTING`] the document
+    /// gets no operation, so a hostile one cannot overflow the stack.
+    fn selection_set(&mut self, depth: usize) -> Option<Vec<Item>> {
+        if !self.at('{') || depth > MAX_NESTING {
             return None;
         }
         self.i += 1;
@@ -214,7 +221,7 @@ impl Doc<'_> {
                             self.i += 1;
                             self.name();
                             self.skip_directives();
-                            items.extend(self.selection_set()?);
+                            items.extend(self.selection_set(depth + 1)?);
                         }
                         Some(Token::Name(_)) => {
                             items.push(Item::Fragment(self.name()?));
@@ -222,7 +229,7 @@ impl Doc<'_> {
                         }
                         _ => {
                             self.skip_directives();
-                            items.extend(self.selection_set()?);
+                            items.extend(self.selection_set(depth + 1)?);
                         }
                     }
                 }
@@ -253,7 +260,7 @@ fn root_fields(query: &str, name: Option<&str>) -> Vec<String> {
     let mut fragments: Vec<(String, Vec<Item>)> = Vec::new();
     while doc.peek().is_some() {
         if doc.at('{') {
-            let Some(items) = doc.selection_set() else {
+            let Some(items) = doc.selection_set(0) else {
                 return Vec::new();
             };
             operations.push((None, items));
@@ -267,7 +274,7 @@ fn root_fields(query: &str, name: Option<&str>) -> Vec<String> {
                 let op_name = doc.name();
                 doc.skip_group('(', ')');
                 doc.skip_directives();
-                let Some(items) = doc.selection_set() else {
+                let Some(items) = doc.selection_set(0) else {
                     return Vec::new();
                 };
                 operations.push((op_name, items));
@@ -277,7 +284,7 @@ fn root_fields(query: &str, name: Option<&str>) -> Vec<String> {
                     return Vec::new();
                 };
                 doc.skip_directives();
-                let Some(items) = doc.selection_set() else {
+                let Some(items) = doc.selection_set(0) else {
                     return Vec::new();
                 };
                 fragments.push((f, items));
@@ -289,25 +296,51 @@ fn root_fields(query: &str, name: Option<&str>) -> Vec<String> {
         Some(n) => operations.iter().find(|(o, _)| o.as_deref() == Some(n)),
         None => operations.first(),
     };
-    let mut fields = Vec::new();
-    if let Some((_, items)) = chosen {
-        expand(items, &fragments, 0, &mut fields);
-    }
-    fields
+    let Some((_, items)) = chosen else {
+        return Vec::new();
+    };
+    let by_name: HashMap<&str, &[Item]> = fragments
+        .iter()
+        .map(|(f, items)| (f.as_str(), items.as_slice()))
+        .collect();
+    let mut acc = Expanded::default();
+    expand(items, &by_name, 0, &mut acc);
+    acc.fields.into_iter().map(String::from).collect()
 }
 
-/// Adds the field names of `items`, following fragment spreads (a fragment
-/// that spreads itself stops after a few levels).
-fn expand(items: &[Item], fragments: &[(String, Vec<Item>)], depth: u8, out: &mut Vec<String>) {
+/// What [`expand`] has collected so far.
+#[derive(Default)]
+struct Expanded<'a> {
+    fields: Vec<&'a str>,
+    seen_fields: HashSet<&'a str>,
+    seen_fragments: HashSet<&'a str>,
+}
+
+/// Adds the field names of `items` that are not collected yet, following
+/// fragment spreads. Each fragment is followed once, so a fragment that
+/// spreads itself, or one spread many times, costs no more. A chain of
+/// fragments deeper than [`MAX_NESTING`] is not followed further.
+fn expand<'a>(
+    items: &'a [Item],
+    fragments: &HashMap<&'a str, &'a [Item]>,
+    depth: usize,
+    acc: &mut Expanded<'a>,
+) {
     for item in items {
         match item {
-            Item::Field(f) => out.push(f.clone()),
-            Item::Fragment(name) if depth < 8 => {
-                if let Some((_, inner)) = fragments.iter().find(|(f, _)| f == name) {
-                    expand(inner, fragments, depth + 1, out);
+            Item::Field(f) => {
+                if acc.seen_fields.insert(f) {
+                    acc.fields.push(f);
                 }
             }
-            Item::Fragment(_) => {}
+            Item::Fragment(name) => {
+                if depth >= MAX_NESTING || !acc.seen_fragments.insert(name) {
+                    continue;
+                }
+                if let Some(inner) = fragments.get(name.as_str()) {
+                    expand(inner, fragments, depth + 1, acc);
+                }
+            }
         }
     }
 }
@@ -605,6 +638,68 @@ mod tests {
         );
         // A search query is not GraphQL.
         assert_eq!(op(r#"{"query":"title:{alpha TO omega}"}"#), None);
+    }
+
+    #[test]
+    fn the_operation_survives_odd_but_valid_documents() {
+        let op = |body: &str| with_body(body).operation();
+        // A comment ends at a bare CR; a byte-order mark is ignored.
+        assert_eq!(
+            op(r##"{"query":"# note\r{ shop { name } }"}"##).as_deref(),
+            Some("shop")
+        );
+        assert_eq!(
+            op(r#"{"query":"\ufeffmutation { checkoutComplete { order { id } } }"}"#).as_deref(),
+            Some("checkoutComplete")
+        );
+        // A field selected twice is named once.
+        assert_eq!(
+            op(r#"{"query":"{ shop { name } shop { id } }"}"#).as_deref(),
+            Some("shop")
+        );
+        assert_eq!(
+            op(r#"{"query":"mutation { ...F ...F } fragment F on Mutation { checkoutComplete { order { id } } }"}"#)
+                .as_deref(),
+            Some("checkoutComplete")
+        );
+        // A chain of nine fragments, and a fragment that spreads itself.
+        let mut chain = String::from("{ ...F1 }");
+        for k in 1..9 {
+            chain += &format!(" fragment F{k} on Query {{ ...F{} }}", k + 1);
+        }
+        chain += " fragment F9 on Query { shop { name } }";
+        let body = serde_json::json!({ "query": chain }).to_string();
+        assert_eq!(op(&body).as_deref(), Some("shop"));
+        assert_eq!(
+            op(r#"{"query":"{ ...F } fragment F on Query { shop ...F }"}"#).as_deref(),
+            Some("shop")
+        );
+    }
+
+    #[test]
+    fn a_hostile_document_costs_little() {
+        // Ten spreads of the next fragment at each of 8 levels: 10^8 fields
+        // if each spread is expanded again.
+        let mut doc = String::from("{ ");
+        doc += &"...F0 ".repeat(10);
+        doc += "}";
+        for k in 0..7 {
+            doc += &format!(
+                " fragment F{k} on Query {{ {}}}",
+                format!("...F{} ", k + 1).repeat(10)
+            );
+        }
+        doc += " fragment F7 on Query { shop }";
+        let body = serde_json::json!({ "query": doc }).to_string();
+        assert_eq!(with_body(&body).operation().as_deref(), Some("shop"));
+        // 20,000 nested inline fragments must not overflow the stack.
+        let deep = format!(
+            "mutation {{ {}checkoutComplete{} }}",
+            "... on Mutation { ".repeat(20_000),
+            " }".repeat(20_000)
+        );
+        let body = serde_json::json!({ "query": deep }).to_string();
+        assert_eq!(with_body(&body).operation(), None);
     }
 
     #[test]
