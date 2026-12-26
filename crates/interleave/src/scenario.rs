@@ -87,10 +87,9 @@ impl Request {
             }
         }
         let raw = self.headers.iter().any(|(name, value)| {
+            let media = value.split(';').next().unwrap_or_default();
             name.eq_ignore_ascii_case("content-type")
-                && value
-                    .to_ascii_lowercase()
-                    .starts_with("application/graphql")
+                && media.trim().eq_ignore_ascii_case("application/graphql")
         });
         if raw {
             return match std::str::from_utf8(&bytes) {
@@ -105,9 +104,9 @@ impl Request {
         let mut name = None;
         for pair in params.split('&') {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            match key {
-                "query" => query = url_decode(value),
-                "operationName" => name = url_decode(value).filter(|n| !n.is_empty()),
+            match url_decode(key).as_deref() {
+                Some("query") => query = url_decode(value),
+                Some("operationName") => name = url_decode(value).filter(|n| !n.is_empty()),
                 _ => {}
             }
         }
@@ -759,6 +758,10 @@ mod tests {
         assert_eq!(get.graphql(), Graphql::Operation("shop".into()));
         get.path = "/graphql/?operationName=B&query=query+A+{+first+}+query+B+{+second+}".into();
         assert_eq!(get.graphql(), Graphql::Operation("second".into()));
+        // Encoded parameter names count too.
+        get.path =
+            "/graphql/?query=query+A+%7Bfirst%7D+query+B+%7Bsecond%7D&%6FperationName=B".into();
+        assert_eq!(get.graphql(), Graphql::Operation("second".into()));
         // A REST search parameter is not GraphQL.
         get.path = "/products?query=red+shoes".into();
         assert_eq!(get.graphql(), Graphql::No);
@@ -769,6 +772,13 @@ mod tests {
             "application/graphql; charset=utf-8".into(),
         )];
         assert_eq!(raw.graphql(), Graphql::Operation("checkoutComplete".into()));
+        // Another media type that starts the same way is not raw GraphQL.
+        let mut other = with_body(r#"{"data":{"shop":null}}"#);
+        other.headers = vec![(
+            "content-type".into(),
+            "application/graphql-response+json".into(),
+        )];
+        assert_eq!(other.graphql(), Graphql::No);
         // The same text without that header is not read as GraphQL.
         raw.headers.clear();
         assert_eq!(raw.graphql(), Graphql::No);
