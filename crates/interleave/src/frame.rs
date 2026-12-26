@@ -6,7 +6,12 @@
 
 use std::io;
 
-use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::pin::Pin;
+use std::task::Poll;
+
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter,
+};
 
 use crate::decode;
 use crate::gate::{self, Arrival, BackendPid, Gate};
@@ -42,6 +47,11 @@ const MAX_KEY_DATA_BODY: u64 = 4 + 256;
 /// pieces, so a 1 GB row never sits in memory. On a clean end (between messages),
 /// shuts down `writer` so the other side sees the close too.
 ///
+/// Output is buffered, and the buffer is flushed whenever the input has no
+/// more bytes ready, and before a hold. So the messages of one burst (all the
+/// rows of one answer) leave in one write system call, and a message never
+/// waits in the buffer while the proxy waits for input (D-134, supersedes D-036).
+///
 /// From the app, Query, Parse, Bind and Execute bodies up to 16 MiB are read whole,
 /// forwarded, and then decoded, so a decode problem never changes what Postgres
 /// gets (D-041). A `Tracker` follows prepared statements and reports each run (D-045).
@@ -56,126 +66,217 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let mut writer = BufWriter::new(writer);
     let mut header = [0u8; 5];
     let mut tracker = Tracker::default();
     // The next app message starts a batch: nothing was sent yet, or the last
     // message was a Query or a Sync. The gate holds only here (D-116).
     let mut batch_start = true;
-    loop {
-        // A stream that ends before a new message starts is a clean close.
-        // A reset there is one too: the peer left between messages, and only
-        // the timing of unread bytes decides if its kernel sends FIN or reset (D-057).
-        match reader.read(&mut header[..1]).await {
-            Ok(0) => {
-                writer.shutdown().await?;
-                return Ok(());
+    let result = async {
+        loop {
+            // Nothing more to read right now: send what is buffered before we
+            // wait, or both sides could wait on each other forever.
+            match input_ready(reader).await {
+                Ok(true) => {}
+                Ok(false) => writer.flush().await?,
+                // A reset between messages is a clean close (D-057).
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                    writer.flush().await?;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
-            Ok(_) => {}
-            Err(e) => return Err(e),
-        }
-        reader.read_exact(&mut header[1..]).await?;
-        let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
-        if length < 4 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "message type {:?} has length {length}, below 4",
+            // A stream that ends before a new message starts is a clean close.
+            // A reset there is one too: the peer left between messages, and only
+            // the timing of unread bytes decides if its kernel sends FIN or reset (D-057).
+            match reader.read(&mut header[..1]).await {
+                Ok(0) => {
+                    writer.shutdown().await?;
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                    // What came before the reset still goes out, as it did
+                    // before the output buffer.
+                    writer.flush().await?;
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+            read_exact(reader, &mut writer, &mut header[1..]).await?;
+            let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+            if length < 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "message type {:?} has length {length}, below 4",
+                        header[0] as char
+                    ),
+                ));
+            }
+            let body = u64::from(length - 4);
+            if let Direction::FromServer { pid } = &direction
+                && header[0] == decode::BACKEND_KEY_DATA
+                && body <= MAX_KEY_DATA_BODY
+            {
+                // Capped just above, so this allocation is small.
+                let mut buf = vec![0u8; body as usize];
+                read_exact(reader, &mut writer, &mut buf).await?;
+                if let Some(found) = decode::backend_pid(&buf) {
+                    pid.store(found, std::sync::atomic::Ordering::SeqCst);
+                }
+                writer.write_all(&header).await?;
+                writer.write_all(&buf).await?;
+                continue;
+            }
+            if let Direction::FromApp {
+                conn,
+                trace,
+                current,
+                gate,
+                pid,
+            } = &direction
+                && decode::is_tracked(header[0])
+            {
+                let starts_batch = std::mem::replace(&mut batch_start, header[0] == decode::QUERY);
+                if body <= decode::MAX_DECODE_BODY {
+                    // Capped at 16 MiB just above, so this allocation is bounded.
+                    let mut buf = vec![0u8; body as usize];
+                    read_exact(reader, &mut writer, &mut buf).await?;
+                    let message = decode::decode(header[0], &buf);
+                    // Hold here, before anything of this batch is forwarded, if this
+                    // connection is the first copy to reach the hold point (D-111).
+                    if let (Some(gate), true, Ok(message)) = (gate, starts_batch, &message)
+                        && let Some(sql) = tracker.sql_ahead(message)
+                        && let Arrival::Wait(waiter) = gate.arrive(*conn, sql)
+                    {
+                        // Earlier messages of this connection must not wait with it.
+                        writer.flush().await?;
+                        let lock_wait =
+                            locks::someone_waits_on(gate.monitor.clone(), gate::pid_of(pid));
+                        gate.wait(waiter, lock_wait).await;
+                    }
+                    // Reserve the trace line's place before forwarding, so no `.await`
+                    // sits between "forwarded" and "line queued". An abort at shutdown
+                    // can then never forward a statement without its line (D-061).
+                    // Waits when the channel is full, so no run is lost (D-047). If the
+                    // writer has stopped, close this connection: a silent gap in the
+                    // trace is worse.
+                    let permit = trace
+                        .reserve()
+                        .await
+                        .map_err(|_| io::Error::other("the trace writer has stopped"))?;
+                    let run = track(&mut tracker, *conn, header[0], message);
+                    // Read the tag before forwarding: the request that holds the
+                    // turn now is the one that sent this statement (D-076).
+                    let request = trace::request_now(current);
+                    writer.write_all(&header).await?;
+                    writer.write_all(&buf).await?;
+                    if let Some(run) = run {
+                        if let Some(gate) = gate {
+                            gate.ran(*conn, run.sql());
+                        }
+                        permit.send(Event {
+                            ts_us: trace::now_us(),
+                            conn: *conn,
+                            request,
+                            run,
+                        });
+                    }
+                    continue;
+                }
+                eprintln!(
+                    "interleave: conn {conn}: {:?} of {body} bytes is too big to decode",
                     header[0] as char
+                );
+                tracker.forget(header[0]);
+            }
+            if let Direction::FromApp { .. } = &direction
+                && !decode::is_tracked(header[0])
+            {
+                batch_start = header[0] == decode::SYNC;
+            }
+            writer.write_all(&header).await?;
+            copy_body(reader, &mut writer, body).await?;
+        }
+    }
+    .await;
+    // Whole messages read before the error still go out, as they did
+    // before the output buffer. The first error is the one returned.
+    if result.is_err() {
+        let _ = writer.flush().await;
+    }
+    result
+}
+
+/// Copy `body` bytes from the reader's buffer into `writer`, with no
+/// allocation per message. Not `tokio::io::copy_buf`: it flushes at the end,
+/// which would undo the output buffer (D-134).
+async fn copy_body<R, W>(reader: &mut R, writer: &mut W, body: u64) -> io::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut left = body;
+    while left > 0 {
+        if !input_ready(reader).await? {
+            writer.flush().await?;
+        }
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "stream ended inside a message: {} of {body} body bytes",
+                    body - left
                 ),
             ));
         }
-        let body = u64::from(length - 4);
-        if let Direction::FromServer { pid } = &direction
-            && header[0] == decode::BACKEND_KEY_DATA
-            && body <= MAX_KEY_DATA_BODY
-        {
-            // Capped just above, so this allocation is small.
-            let mut buf = vec![0u8; body as usize];
-            reader.read_exact(&mut buf).await?;
-            if let Some(found) = decode::backend_pid(&buf) {
-                pid.store(found, std::sync::atomic::Ordering::SeqCst);
-            }
-            writer.write_all(&header).await?;
-            writer.write_all(&buf).await?;
-            continue;
-        }
-        if let Direction::FromApp {
-            conn,
-            trace,
-            current,
-            gate,
-            pid,
-        } = &direction
-            && decode::is_tracked(header[0])
-        {
-            let starts_batch = std::mem::replace(&mut batch_start, header[0] == decode::QUERY);
-            if body <= decode::MAX_DECODE_BODY {
-                // Capped at 16 MiB just above, so this allocation is bounded.
-                let mut buf = vec![0u8; body as usize];
-                reader.read_exact(&mut buf).await?;
-                let message = decode::decode(header[0], &buf);
-                // Hold here, before anything of this batch is forwarded, if this
-                // connection is the first copy to reach the hold point (D-111).
-                if let (Some(gate), true, Ok(message)) = (gate, starts_batch, &message)
-                    && let Some(sql) = tracker.sql_ahead(message)
-                    && let Arrival::Wait(waiter) = gate.arrive(*conn, sql)
-                {
-                    let lock_wait =
-                        locks::someone_waits_on(gate.monitor.clone(), gate::pid_of(pid));
-                    gate.wait(waiter, lock_wait).await;
-                }
-                // Reserve the trace line's place before forwarding, so no `.await`
-                // sits between "forwarded" and "line queued". An abort at shutdown
-                // can then never forward a statement without its line (D-061).
-                // Waits when the channel is full, so no run is lost (D-047). If the
-                // writer has stopped, close this connection: a silent gap in the
-                // trace is worse.
-                let permit = trace
-                    .reserve()
-                    .await
-                    .map_err(|_| io::Error::other("the trace writer has stopped"))?;
-                let run = track(&mut tracker, *conn, header[0], message);
-                // Read the tag before forwarding: the request that holds the
-                // turn now is the one that sent this statement (D-076).
-                let request = trace::request_now(current);
-                writer.write_all(&header).await?;
-                writer.write_all(&buf).await?;
-                if let Some(run) = run {
-                    if let Some(gate) = gate {
-                        gate.ran(*conn, run.sql());
-                    }
-                    permit.send(Event {
-                        ts_us: trace::now_us(),
-                        conn: *conn,
-                        request,
-                        run,
-                    });
-                }
-                continue;
-            }
-            eprintln!(
-                "interleave: conn {conn}: {:?} of {body} bytes is too big to decode",
-                header[0] as char
-            );
-            tracker.forget(header[0]);
-        }
-        if let Direction::FromApp { .. } = &direction
-            && !decode::is_tracked(header[0])
-        {
-            batch_start = header[0] == decode::SYNC;
-        }
-        // Each message goes out at once, without an output buffer (D-036).
-        writer.write_all(&header).await?;
-        // copy_buf reuses the reader's buffer, so there is no allocation per message.
-        let copied = tokio::io::copy_buf(&mut (&mut *reader).take(body), writer).await?;
-        if copied != body {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("stream ended inside a message: {copied} of {body} body bytes"),
-            ));
-        }
+        // `left` may be larger than usize on a 32-bit machine; the chunk is not.
+        let n = chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        writer.write_all(&chunk[..n]).await?;
+        reader.consume(n);
+        left -= n as u64;
     }
+    Ok(())
+}
+
+/// `read_exact`, but the output is flushed before any wait for input, so a
+/// whole message never sits in the buffer while the rest of the next one is
+/// on its way (D-134).
+async fn read_exact<R, W>(reader: &mut R, writer: &mut W, buf: &mut [u8]) -> io::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut done = 0;
+    while done < buf.len() {
+        if !input_ready(reader).await? {
+            writer.flush().await?;
+        }
+        let n = reader.read(&mut buf[done..]).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        done += n;
+    }
+    Ok(())
+}
+
+/// True if the reader has bytes ready now (buffered, or in the socket) or
+/// the end to report; an error to report is returned. False if a read would
+/// wait. It never waits.
+async fn input_ready<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<bool> {
+    // An error seen here is returned, not dropped: a buffered reader hands
+    // an error out only once, and the next read would report a plain end.
+    std::future::poll_fn(|cx| {
+        Poll::Ready(match Pin::new(&mut *reader).poll_fill_buf(cx) {
+            Poll::Ready(Ok(_)) => Ok(true),
+            Poll::Ready(Err(e)) => Err(e),
+            Poll::Pending => Ok(false),
+        })
+    })
+    .await
 }
 
 /// Decode one app message, update the tracker, and return the statement run
@@ -604,5 +705,138 @@ mod gate_tests {
         assert_eq!(run(input, &gate).await, Duration::ZERO);
         let outcome = gate.disarm();
         assert!(!outcome.held && outcome.pipelined);
+    }
+
+    /// A writer that counts its write calls (each one is a system call on a socket).
+    #[derive(Default)]
+    struct Counting {
+        writes: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl tokio::io::AsyncWrite for Counting {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_messages_leaves_in_one_write() {
+        // D-134: 50 rows that are all ready at once go out together, not as
+        // 100 writes (a header and a body each).
+        let mut input = Vec::new();
+        for i in 0..50u8 {
+            input.extend(frame(b'D', &[0, 1, 0, 0, 0, 1, b'0' + i % 10]));
+        }
+        input.extend(frame(b'Z', b"I"));
+        let mut reader = BufReader::new(&input[..]);
+        let mut out = Counting::default();
+        let direction = Direction::FromServer {
+            pid: BackendPid::default(),
+        };
+        forward_frames(&mut reader, &mut out, direction)
+            .await
+            .expect("forward");
+        assert_eq!(out.bytes, input);
+        assert_eq!(out.writes, 1, "one write for the whole burst");
+    }
+
+    #[tokio::test]
+    async fn a_message_is_sent_while_the_input_stays_open() {
+        // The buffer must flush when no more input is ready, or a client that
+        // waits for its answer would wait forever.
+        let (mut app, proxy_in) = tokio::io::duplex(1024);
+        let (proxy_out, mut postgres) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move {
+            let mut reader = BufReader::new(proxy_in);
+            let mut writer = proxy_out;
+            let direction = Direction::FromServer {
+                pid: BackendPid::default(),
+            };
+            forward_frames(&mut reader, &mut writer, direction).await
+        });
+        let query = frame(b'Q', b"SELECT 1\0");
+        app.write_all(&query).await.expect("send");
+        let mut got = vec![0u8; query.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            postgres.read_exact(&mut got),
+        )
+        .await
+        .expect("the message must arrive while the input is still open")
+        .expect("read");
+        assert_eq!(got, query);
+        drop(app);
+        task.await.expect("join").expect("clean end");
+    }
+
+    #[tokio::test]
+    async fn a_message_is_sent_while_the_next_one_is_half_read() {
+        // A whole message and the first byte of the next: the proxy must send
+        // the whole one before it waits for the rest of the next.
+        let (mut app, proxy_in) = tokio::io::duplex(1024);
+        let (proxy_out, mut postgres) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move {
+            let mut reader = BufReader::new(proxy_in);
+            let mut writer = proxy_out;
+            let direction = Direction::FromServer {
+                pid: BackendPid::default(),
+            };
+            forward_frames(&mut reader, &mut writer, direction).await
+        });
+        let first = frame(b'Z', b"I");
+        let second = frame(b'Z', b"T");
+        let mut bytes = first.clone();
+        bytes.extend_from_slice(&second[..2]);
+        app.write_all(&bytes).await.expect("send");
+        let mut got = vec![0u8; first.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            postgres.read_exact(&mut got),
+        )
+        .await
+        .expect("the whole message must arrive while the next is half read")
+        .expect("read");
+        assert_eq!(got, first);
+        app.write_all(&second[2..]).await.expect("send the rest");
+        drop(app);
+        task.await.expect("join").expect("clean end");
+    }
+
+    #[tokio::test]
+    async fn whole_messages_go_out_before_a_broken_one_fails() {
+        // A whole message, then a stream that ends inside the next header:
+        // the whole one is still sent, then the error is returned.
+        let first = frame(b'Z', b"I");
+        let mut input = first.clone();
+        input.extend_from_slice(&[b'N', 0, 0]);
+        let mut reader = BufReader::new(&input[..]);
+        let mut out = Vec::new();
+        let direction = Direction::FromServer {
+            pid: BackendPid::default(),
+        };
+        let err = forward_frames(&mut reader, &mut out, direction)
+            .await
+            .expect_err("the stream ends inside a header");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(out, first);
     }
 }

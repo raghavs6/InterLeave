@@ -1047,3 +1047,399 @@ async fn hand_named_pairs_find_write_skew() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Phase 8, the whole tool in one command (D-135..D-139): `interleave run`
+/// with vulnshop's own `interleave.yaml` (only ports, paths and the database
+/// changed for the test). It starts the app itself, records with
+/// `record_demo.py`, analyzes and attacks. Every planted bug is a race,
+/// including the write skew, which needs no hand-named pair: the recording
+/// has both doctors, and the attack pairs them by route. Every safe twin is
+/// safe, the exit code is 1, and the data is back at its start state.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_finds_every_planted_bug_from_the_example_settings() {
+    let db = "vulnshop_test_run";
+    fresh_db(db).await;
+    let dir = std::env::temp_dir().join(format!("interleave-run-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make temp dir");
+    let example = std::fs::read_to_string(format!("{APP_DIR}/interleave.yaml"))
+        .expect("read the example settings");
+    let pg = upstream();
+    let python = python();
+    let (app_port, proxy_port, recorder_port) = (free_port(), free_port(), free_port());
+    let mut text = String::new();
+    for line in example.lines() {
+        let line = if line.starts_with("database:") {
+            format!("database: postgresql://postgres@{pg}/{db}")
+        } else if line.trim_start().starts_with("command:") {
+            format!("  command: {python} -m uvicorn --app-dir {APP_DIR} app:app --port {app_port}")
+        } else if line.trim_start().starts_with("address:") {
+            format!("  address: 127.0.0.1:{app_port}")
+        } else if line.starts_with("record:") {
+            format!("record: {python} {APP_DIR}/record_demo.py")
+        } else {
+            line.to_string()
+        };
+        text += &line;
+        text.push('\n');
+    }
+    text += &format!(
+        "proxy: 127.0.0.1:{proxy_port}\nrecorder: 127.0.0.1:{recorder_port}\nout: {}\n",
+        dir.display()
+    );
+    let config = dir.join("interleave.yaml");
+    std::fs::write(&config, &text).expect("write the settings");
+
+    let run = Command::new(env!("CARGO_BIN_EXE_interleave"))
+        .arg("run")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(180), run)
+        .await
+        .expect("run finished within 180 s")
+        .expect("run ran");
+    let output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "a race bug exits 1\n{output}");
+    let json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("report.json")).expect("read report.json"),
+    )
+    .expect("report.json is JSON");
+    let got: Vec<_> = verdicts(&json)
+        .into_iter()
+        .map(|(e, v, _)| (e, v))
+        .collect();
+    let want: Vec<_> = [
+        ("/redeem", "race"),
+        ("/redeem_safe", "safe"),
+        ("/buy", "race"),
+        ("/buy_safe", "safe"),
+        ("/transfer", "race"),
+        ("/oncall/leave", "race"),
+        ("/oncall/leave_safe", "safe"),
+    ]
+    .iter()
+    .map(|(e, v)| (e.to_string(), v.to_string()))
+    .collect();
+    assert_eq!(got, want, "{output}");
+    assert_eq!(
+        json["findings"].as_array().map(Vec::len),
+        Some(4),
+        "{output}"
+    );
+    // The plain result names both requests of a paired race (D-146).
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let result = stdout
+        .lines()
+        .find(|l| l.starts_with("RESULT:"))
+        .unwrap_or_default();
+    assert!(result.contains("found 4 race bugs"), "{output}");
+    assert!(
+        result.contains("/oncall/leave?doctor=1, paired with request"),
+        "{result}"
+    );
+    // The recording stays out of git (D-145).
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".gitignore"))
+            .ok()
+            .as_deref(),
+        Some("*\n")
+    );
+    // The data is back, the saved copy is gone, and the app was stopped.
+    assert!(invariant(db, "SELECT count(*) = 0 FROM redemptions").await);
+    assert!(
+        invariant(
+            db,
+            "SELECT count(*) = 2 FROM doctors WHERE shift = 'racy' AND on_call"
+        )
+        .await
+    );
+    assert!(
+        !invariant(
+            db,
+            "SELECT count(*) > 0 FROM pg_namespace WHERE nspname = 'interleave_snapshot'"
+        )
+        .await
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", app_port))
+            .await
+            .is_err(),
+        "the app was stopped"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An app that starts for the record step but crashes when it is started
+/// again for the attack: `interleave run` must say so at once, not after
+/// `app.wait_seconds` (here 120 s), and still put the data back.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_reports_an_app_that_crashes_on_its_second_start_at_once() {
+    let db = "vulnshop_test_run_crash";
+    fresh_db(db).await;
+    let dir = std::env::temp_dir().join(format!("interleave-run-crash-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make temp dir");
+    let flag = dir.join("started-once");
+    let pg = upstream();
+    let python = python();
+    let (app_port, proxy_port, recorder_port) = (free_port(), free_port(), free_port());
+    let text = format!(
+        "version: 1
+database: postgresql://postgres@{pg}/{db}
+app:
+  command: \"if [ -e {flag} ]; then echo crash >&2; exit 3; fi; touch {flag}; exec {python} -m uvicorn --app-dir {APP_DIR} app:app --port {app_port}\"
+  address: 127.0.0.1:{app_port}
+  wait_seconds: 120
+record: {python} {APP_DIR}/record_demo.py
+proxy: 127.0.0.1:{proxy_port}
+recorder: 127.0.0.1:{recorder_port}
+out: {out}
+",
+        flag = flag.display(),
+        out = dir.display()
+    );
+    let config = dir.join("interleave.yaml");
+    std::fs::write(&config, &text).expect("write the settings");
+    let run = Command::new(env!("CARGO_BIN_EXE_interleave"))
+        .arg("run")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("run gave up well before app.wait_seconds")
+        .expect("run ran");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("the app exited"), "{stderr}");
+    assert!(stderr.contains("app-attack.log"), "{stderr}");
+    assert!(invariant(db, "SELECT count(*) = 0 FROM redemptions").await);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A request that needs data an earlier recorded request made (D-142): the
+/// recording creates coupon NEW1, then redeems it. The attack must rebuild
+/// the data `/redeem` saw (replay the create first); from the start data
+/// alone, NEW1 does not exist and no race can show.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_replays_the_earlier_requests_a_candidate_depends_on() {
+    let db = "vulnshop_test_run_prefix";
+    fresh_db(db).await;
+    let dir = std::env::temp_dir().join(format!("interleave-run-prefix-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make temp dir");
+    let driver = dir.join("drive.py");
+    std::fs::write(
+        &driver,
+        "import os, urllib.request\n\
+         base = os.environ['INTERLEAVE_URL']\n\
+         for path in ['/coupons?code=NEW1', '/redeem?code=NEW1']:\n\
+         \x20   urllib.request.urlopen(urllib.request.Request(base + path, data=b'', method='POST'))\n",
+    )
+    .expect("write the driver");
+    let pg = upstream();
+    let python = python();
+    let (app_port, proxy_port, recorder_port) = (free_port(), free_port(), free_port());
+    let text = format!(
+        "version: 1
+database: postgresql://postgres@{pg}/{db}
+app:
+  command: {python} -m uvicorn --app-dir {APP_DIR} app:app --port {app_port}
+  address: 127.0.0.1:{app_port}
+record: {python} {driver}
+invariants:
+  - \"SELECT count(*) <= 1 FROM redemptions WHERE code = 'NEW1'\"
+proxy: 127.0.0.1:{proxy_port}
+recorder: 127.0.0.1:{recorder_port}
+out: {out}
+",
+        driver = driver.display(),
+        out = dir.display()
+    );
+    let config = dir.join("interleave.yaml");
+    std::fs::write(&config, &text).expect("write the settings");
+    let run = Command::new(env!("CARGO_BIN_EXE_interleave"))
+        .arg("run")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(120), run)
+        .await
+        .expect("run finished in time")
+        .expect("run ran");
+    let output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "{output}");
+    let json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("report.json")).expect("read report.json"),
+    )
+    .expect("report.json is JSON");
+    let got: Vec<_> = verdicts(&json)
+        .into_iter()
+        .map(|(e, v, _)| (e, v))
+        .collect();
+    assert_eq!(
+        got,
+        [("/redeem".to_string(), "race".to_string())],
+        "{output}"
+    );
+    // The start data is back: NEW1 is gone again, and so are both copies.
+    assert!(invariant(db, "SELECT count(*) = 0 FROM coupons WHERE code = 'NEW1'").await);
+    assert!(
+        !invariant(
+            db,
+            "SELECT count(*) > 0 FROM pg_namespace WHERE nspname LIKE 'interleave_snapshot%'"
+        )
+        .await
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A database that does not look like a test copy (here: a table with more
+/// rows than test data has) stops the run before anything changes (D-143):
+/// exit 2, the app never starts, no saved copy is made.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_refuses_a_database_that_does_not_look_like_a_test_copy() {
+    let db = "vulnshop_test_run_guard";
+    fresh_db(db).await;
+    let pg = upstream();
+    let (client, connection) = tokio_postgres::connect(
+        &format!(
+            "host={} port={} user=postgres dbname={db}",
+            pg.ip(),
+            pg.port()
+        ),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .expect("connect to the test database");
+    tokio::spawn(connection);
+    client
+        .batch_execute(
+            "CREATE TABLE big AS SELECT g AS id FROM generate_series(1, 150000) g; ANALYZE big;",
+        )
+        .await
+        .expect("make a big table");
+    let dir = std::env::temp_dir().join(format!("interleave-run-guard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make temp dir");
+    let flag = dir.join("app-started");
+    let (app_port, proxy_port, recorder_port) = (free_port(), free_port(), free_port());
+    let text = format!(
+        "version: 1
+database: postgresql://postgres@{pg}/{db}
+app:
+  command: \"touch {flag}; sleep 30\"
+  address: 127.0.0.1:{app_port}
+proxy: 127.0.0.1:{proxy_port}
+recorder: 127.0.0.1:{recorder_port}
+out: {out}
+",
+        flag = flag.display(),
+        out = dir.display()
+    );
+    let config = dir.join("interleave.yaml");
+    std::fs::write(&config, &text).expect("write the settings");
+    let run = Command::new(env!("CARGO_BIN_EXE_interleave"))
+        .arg("run")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("run stops at once")
+        .expect("run ran");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("stopped before changing anything"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("table big has about 150000 rows"),
+        "{stderr}"
+    );
+    assert!(!flag.exists(), "the app was started");
+    assert!(
+        invariant(
+            db,
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname LIKE 'interleave_snapshot%')"
+        )
+        .await
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An app left running by a killed run still answers at app.address: the
+/// new run must stop instead of recording and attacking that old process.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_refuses_when_something_already_answers_at_the_app_address() {
+    let db = "vulnshop_test_run_busy";
+    fresh_db(db).await;
+    let old_app = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let app_addr = old_app.local_addr().expect("addr");
+    let dir = std::env::temp_dir().join(format!("interleave-run-busy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("make temp dir");
+    let flag = dir.join("app-started");
+    let pg = upstream();
+    let (proxy_port, recorder_port) = (free_port(), free_port());
+    let text = format!(
+        "version: 1
+database: postgresql://postgres@{pg}/{db}
+app:
+  command: \"touch {flag}; sleep 30\"
+  address: {app_addr}
+proxy: 127.0.0.1:{proxy_port}
+recorder: 127.0.0.1:{recorder_port}
+out: {out}
+",
+        flag = flag.display(),
+        out = dir.display()
+    );
+    let config = dir.join("interleave.yaml");
+    std::fs::write(&config, &text).expect("write the settings");
+    let run = Command::new(env!("CARGO_BIN_EXE_interleave"))
+        .arg("run")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("run stops at once")
+        .expect("run ran");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("already answers at app.address"),
+        "{stderr}"
+    );
+    assert!(!flag.exists(), "the app was started");
+    drop(old_app);
+    std::fs::remove_dir_all(&dir).ok();
+}

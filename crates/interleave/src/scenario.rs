@@ -269,7 +269,7 @@ mod tests {
             "/../../examples/vulnshop/scenario.example.yaml"
         ));
         let scenario = Scenario::load(path).expect("load the example");
-        assert_eq!(scenario.requests.len(), 8);
+        assert_eq!(scenario.requests.len(), 10);
         assert_eq!(scenario.invariants.len(), 8);
         assert_eq!(scenario.requests[0].path, "/redeem?code=SAVE10");
     }

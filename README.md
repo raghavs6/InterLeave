@@ -18,9 +18,69 @@ If your code is safe (for example it uses `SELECT ... FOR UPDATE`), request B wa
 
 **Use a test database only. Never point InterLeave at production.**
 
+## Quick start
+
+You need your app, a Postgres **test** database, and a way to send your app some requests (API tests, a script, or curl).
+
+**1. Install.** Build it (needs Rust, a C compiler and libclang), or download a binary from the [releases](https://github.com/raghavs6/interleave/releases) page once one is published:
+
+```sh
+cargo install --locked --git https://github.com/raghavs6/interleave interleave
+```
+
+**2. Describe your app.** In your app's folder:
+
+```sh
+interleave init        # writes interleave.yaml, with comments
+```
+
+Fill in four things:
+
+```yaml
+version: 1
+database: postgres://postgres:${PGPASSWORD}@127.0.0.1:5432/shop_test   # a superuser login to the TEST database
+app:
+  command: npm start             # InterLeave starts your app, with DATABASE_URL pointed at its proxy
+  address: 127.0.0.1:3000        # where your app listens
+record: npm run api-tests -- --base-url $INTERLEAVE_URL   # sends the requests to check
+invariants:                      # optional: SQL that must stay true
+  - SELECT count(*) <= 1 FROM redemptions WHERE code = 'SAVE10'
+```
+
+`${NAME}` is read from the environment, so the password can stay out of the file.
+
+**3. Check.** Run `interleave init` again. It changes nothing; it checks each setting and says in plain words what to fix:
+
+```text
+  ok  logged in to the database at 127.0.0.1:5432
+  ok  it looks like a test database
+  FIX the app command "npm" is not found; run `interleave` in your app's folder, or fix app.command
+```
+
+**4. Run.**
+
+```sh
+interleave run
+```
+
+InterLeave starts your app, records the requests, finds the suspects, and attacks each one. It prints one line per suspect and ends with one plain sentence, such as `RESULT: InterLeave found 1 race bug. When two of these requests run at the same time, the app saves a wrong result: POST /redeem`. It writes `interleave-out/report.md`, and puts your data back the way it found it. The exit code is 1 if it proved a race bug, 0 if not, and 2 if something went wrong, so `interleave run` works as a CI step.
+
+A complete example is in [examples/vulnshop](examples/vulnshop): `interleave run` there finds all 4 planted bugs, calls 3 fixed twins safe, and does not even list the fourth (it has no read-then-write).
+
+## Safety
+
+InterLeave changes your data on purpose, many times. These guards keep that away from data you care about:
+
+- **Test databases only.** Before it changes anything, InterLeave checks that the database is on this computer or a private network (Docker counts), is under 1 GB, and has no table over about 100,000 rows (Postgres's own row estimate, so a table that was never analyzed can slip through). If not, it stops and says why. For a throwaway test copy that fails a check, add `confirm_test_database: true`. Never point it at production.
+- **Your data comes back.** It saves the data once your app has started (so what the app itself writes at startup, such as migrations, stays) and puts it back at the end, also after Ctrl-C. If the run is killed hard (`kill -9`, a power cut), the next run finds the saved copy and puts the data back first. Do that with this version: an older InterLeave does not know the saved copy and would overwrite it. It refuses to put the copy back if a role other than a superuser could have changed it (it owns or can write the `interleave_snapshot` schema, or is a member of `pg_write_all_data`); then it stops and changes nothing, so you can check the copy, restore by hand, and drop the schema.
+- **Use test keys.** Recorded requests are replayed many times. If your app sends email, SMS or payments, start it with test or sandbox keys, never live ones.
+- **Secrets stay out of git.** The out folder holds request bodies and login tokens, so InterLeave puts a `.gitignore` in it. It does not when the folder already has a `.gitignore` or is your current folder; then make sure git ignores the recordings yourself. Use `${NAME}` in `database:` for the password.
+
 ## Architecture
 
 ![InterLeave architecture: the app talks to Postgres through the InterLeave proxy, which runs three steps: record, analyze, attack](docs/images/architecture.svg)
+
+`interleave run` does all four steps. Each step is also its own command (`record`, `analyze`, `attack`), for when you want to look at or edit the files in between.
 
 1. **record**: InterLeave sits in front of your app and your database. It lets your requests through one at a time and tags each SQL statement with the request that sent it.
 2. **analyze**: It finds each request that reads a table and later writes the same table. These are the suspects.
@@ -29,7 +89,9 @@ If your code is safe (for example it uses `SELECT ... FOR UPDATE`), request B wa
 
 ## Pairing two different requests
 
-Two copies of one request cannot find every bug. Some apps lock the request itself (Medusa locks a cart while it checks out), and some bugs need two different rows (two doctors who both leave the on-call rota). Then name the pair by hand in `scenario.yaml`: record both requests, and add `pair_with` to one of them.
+Two copies of one request cannot find every bug. Some apps lock the request itself (Medusa locks a cart while it checks out), and some bugs need two different rows (two doctors who both leave the on-call rota). So record both requests: if two copies are not a race, InterLeave also pairs the request with another recorded request of the same route (same method and path, other ids or values), such as `/oncall/leave?doctor=1` with `/oncall/leave?doctor=2`.
+
+You can also name the pair by hand in `scenario.yaml` (with `interleave attack`): add `pair_with` to one of the two requests.
 
 ```yaml
 - id: 3

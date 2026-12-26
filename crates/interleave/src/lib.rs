@@ -22,32 +22,32 @@ mod frame;
 mod gate;
 mod http;
 mod locks;
+pub mod run;
+mod safety;
 mod scenario;
+pub mod session;
 mod snapshot;
 mod startup;
 mod trace;
 mod track;
 mod verdict;
 
-pub use analyze::{
-    Candidate, Candidates, analyze, analyze_files, load_candidates, load_trace, summary,
-};
+// What `main.rs` and the tests use. Everything else stays inside the crate.
+pub use analyze::{Candidates, analyze, analyze_files, summary};
 pub use attack::run as run_attack;
-pub use attack::{AttackConfig, wait_for_app};
-pub use gate::{BackendPid, Gate, HoldPoint, Outcome, Release};
+pub use attack::wait_for_app;
+pub use gate::Gate;
 pub use http::{HttpConfig, Recorded, serve_http};
-pub use locks::Monitor;
-pub use scenario::{Request as ScenarioRequest, Scenario};
-pub use snapshot::{Db, Rows, Snapshot, State};
-pub use trace::{
-    CurrentRequest, Event, TraceReceiver, TraceSender, Written, channel as trace_channel,
-    spawn_writer,
-};
+pub use scenario::Scenario;
+pub use snapshot::{Db, Snapshot};
+pub use trace::{CurrentRequest, Event, Written, channel as trace_channel, spawn_writer};
 pub use track::Run;
-pub use verdict::{Report, Verdict, markdown as report_markdown, summary as report_summary};
+pub use verdict::{Report, summary as report_summary};
 
 use frame::Direction;
+use gate::BackendPid;
 use startup::FirstMessage;
+use trace::TraceSender;
 
 /// Command-line interface for the `interleave` program.
 #[derive(Debug, Parser)]
@@ -59,6 +59,13 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Write a commented interleave.yaml to fill in. Start here.
+    Init(InitArgs),
+    /// Do it all, from interleave.yaml: start the app through the proxy,
+    /// record the requests that the record command sends, find the
+    /// candidates, and prove each one. Exit 1 if a race bug is proved, 2 on
+    /// a tool error.
+    Run(RunArgs),
     /// Run a passthrough proxy between the app and Postgres.
     Proxy(ProxyArgs),
     /// Record mode: an HTTP proxy in front of the app and the SQL proxy behind
@@ -71,6 +78,22 @@ pub enum Command {
     /// other, then together while the gate holds the first copy before its
     /// write, and compare. Exit 1 if a race bug is proved, 2 on a tool error.
     Attack(AttackArgs),
+}
+
+/// Flags for `interleave init`.
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// The file to write. An existing file is never replaced: it is checked.
+    #[arg(long, default_value = "interleave.yaml")]
+    pub config: PathBuf,
+}
+
+/// Flags for `interleave run`. Everything else is in the settings file (D-135).
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// The settings file (`interleave init` writes one).
+    #[arg(long, default_value = "interleave.yaml")]
+    pub config: PathBuf,
 }
 
 /// Flags for `interleave attack` (D-117, D-125). The SQL side has the proxy's flags,
@@ -124,6 +147,11 @@ pub struct AttackArgs {
     /// Example: "host=127.0.0.1 port=5432 user=postgres dbname=shop".
     #[arg(long)]
     pub db: String,
+
+    /// Skip the test-database checks (a local or private host, under 1 GB,
+    /// no table over 100,000 rows). Only for a throwaway test database.
+    #[arg(long)]
+    pub confirm_test_database: bool,
 
     /// Seconds a reset waits for the app's locks before it fails.
     #[arg(long, default_value = "10", value_parser = parse_seconds)]

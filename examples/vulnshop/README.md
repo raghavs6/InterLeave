@@ -15,6 +15,16 @@ DATABASE_URL=postgresql://postgres@127.0.0.1:6432/vulnshop uvicorn app:app --por
 curl localhost:8000/health    # {"ok":true}; trace.jsonl shows BEGIN, SELECT 1, COMMIT
 ```
 
+## The short way: `interleave run`
+
+```sh
+pip install -r requirements.txt
+python reset.py --template        # build the vulnshop database (needs Postgres on 127.0.0.1:5432)
+interleave run                    # reads interleave.yaml in this folder
+```
+
+InterLeave starts the app, records the requests that `record_demo.py` sends, and attacks each suspect. It finds `/redeem`, `/buy`, `/transfer` and `/oncall/leave` (write skew, from doctors 1 and 2 together), calls the safe twins it tests safe (`/transfer_safe` writes in one statement, so it is not a suspect), and exits 1. The files are in `interleave-out/`. The sections below do the same steps by hand.
+
 ## Endpoints
 
 | Bug kind | Racy | Safe twin (the fix) |
@@ -39,7 +49,7 @@ cargo run -p interleave -- record --listen 127.0.0.1:6432 --upstream 127.0.0.1:5
     --app 127.0.0.1:8000 --http-listen 127.0.0.1:8080
 DATABASE_URL=postgresql://postgres@127.0.0.1:6432/vulnshop uvicorn app:app --port 8000
 python record_demo.py --url http://127.0.0.1:8080
-# Ctrl-C the recorder: scenario.yaml has 8 requests, trace.jsonl has 40 lines, each tagged
+# Ctrl-C the recorder: scenario.yaml has 10 requests (both doctors of each rota), each statement tagged
 ```
 
 `scenario.example.yaml` is that recording, with the invariants from `race.py` added by hand.
@@ -55,7 +65,10 @@ cargo run -p interleave -- attack --listen 127.0.0.1:6432 --upstream 127.0.0.1:5
     --app 127.0.0.1:8000 --db "host=127.0.0.1 port=5432 user=postgres dbname=vulnshop"
 DATABASE_URL=postgresql://postgres@127.0.0.1:6432/vulnshop uvicorn app:app --port 8000
 # attack prints one verdict per candidate, writes report.md and report.json,
-# puts the data back as it found it, and exits 1: /redeem, /buy and /transfer are race bugs.
+# puts the data back as it found it, and exits 1: /redeem, /buy, /transfer and
+# /oncall/leave are race bugs; /redeem_safe, /buy_safe and /oncall/leave_safe
+# are safe. /transfer_safe is not a candidate at all: it checks and writes in
+# one UPDATE, so there is no read-then-write to attack.
 ```
 
-`/oncall/leave` shows `safe`: two copies of one doctor cannot break the rota. Write skew needs two different doctors (D-118).
+Two copies of one doctor cannot break the rota, so `/oncall/leave` is a race only because the recording has doctor 2 too: the attack pairs doctor 1 with doctor 2 and finds the write skew (D-139).

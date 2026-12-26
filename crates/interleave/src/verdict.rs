@@ -360,7 +360,19 @@ pub fn judge(
             answers(&serial[0].answers)
         ));
     }
-    let (verdict, why) = if proof.found() {
+    let (verdict, why) = if proof.found() && !(serial_ok && outcome.held) {
+        // A difference is proof only against a good baseline, after a run
+        // the gate actually shaped (found on Medusa, 2026-12-25).
+        let reason = if serial_ok {
+            "the gate never held a copy"
+        } else {
+            "one after the other, the app did not answer below 500"
+        };
+        (
+            Verdict::Inconclusive,
+            format!("the data differs, but {reason}, so this is not proof"),
+        )
+    } else if proof.found() {
         let why = if proof.invariants_failed.is_empty() {
             "the gated run left data that no serial order leaves".to_string()
         } else {
@@ -622,7 +634,7 @@ pub fn gate_line(outcome: &Outcome, hold_timeout: Duration) -> String {
     }
 }
 
-fn label(verdict: Verdict) -> &'static str {
+pub fn label(verdict: Verdict) -> &'static str {
     match verdict {
         Verdict::Race => "RACE BUG",
         Verdict::Safe => "safe",
@@ -645,6 +657,41 @@ fn totals(report: &Report) -> String {
         "{races}, {} safe, {} inconclusive\n",
         report.count(Verdict::Safe),
         report.count(Verdict::Inconclusive)
+    )
+}
+
+/// The result in one plain sentence, for a person who reads nothing else.
+pub fn headline(report: &Report) -> String {
+    let total = report.candidates.len();
+    let unsure = report.count(Verdict::Inconclusive);
+    if report.races() > 0 {
+        let names: Vec<String> = report
+            .findings
+            .iter()
+            .map(|f| requests_line(&f.method, &f.path, finding_pair(f)))
+            .collect();
+        return format!(
+            "RESULT: InterLeave found {} race bug{}. When two of these requests run at the same \
+             time, the app saves a wrong result: {}. Each bug comes with a likely fix.\n",
+            report.races(),
+            if report.races() == 1 { "" } else { "s" },
+            names.join("; ")
+        );
+    }
+    if total == 0 {
+        return "RESULT: no race bugs found, but nothing was tested: no recorded request reads a \
+                row and then writes it. Record more requests to test more of the app.\n"
+            .to_string();
+    }
+    if unsure == 0 {
+        return format!(
+            "RESULT: no race bugs found. All {total} risky spots gave the right result when \
+             two requests ran at the same time.\n"
+        );
+    }
+    format!(
+        "RESULT: no race bug proved, but {unsure} of {total} risky spots could not be checked; \
+         each one has a note that says why.\n"
     )
 }
 
@@ -730,12 +777,16 @@ pub fn summary(report: &Report) -> String {
     if report.races() < report.count(Verdict::Race) {
         out += &findings_summary(report);
     }
-    out + &totals(report)
+    out + &totals(report) + &headline(report)
 }
 
 /// `report.md`: everything in `report.json`, for people.
 pub fn markdown(report: &Report) -> String {
-    let mut out = format!("# InterLeave report\n\n{}\n", totals(report));
+    let mut out = format!(
+        "# InterLeave report\n\n**{}**\n{}\n",
+        headline(report).trim_end(),
+        totals(report)
+    );
     if !report.findings.is_empty() {
         out += "## Race bugs\n\n";
         for (i, f) in report.findings.iter().enumerate() {
@@ -788,7 +839,12 @@ pub fn markdown(report: &Report) -> String {
         }
         out += &format!("- Time: {} ms\n", c.ms);
         if c.proof.found() {
-            out += "\n**Proof**\n\n";
+            // A difference counts as proof only in a race verdict (D-141).
+            out += if c.verdict == Verdict::Race {
+                "\n**Proof**\n\n"
+            } else {
+                "\n**Differences seen (not proof)**\n\n"
+            };
             for sql in &c.proof.invariants_failed {
                 out += &format!("- Invariant broken: `{sql}`\n");
             }
@@ -1047,6 +1103,38 @@ mod tests {
         assert_eq!(j.why, "the gated run left data that no serial order leaves");
     }
 
+    /// Found on Medusa with `interleave run` (2026-12-25): one serial run
+    /// got no answers (the app hung), the gate never held, and a table still
+    /// differed. That is not proof: the baseline was broken and the bad
+    /// order was never forced.
+    #[test]
+    fn a_difference_without_a_good_baseline_or_a_hold_is_not_proof() {
+        let one = state(&[("1", "SAVE10", "x")]);
+        let two = state(&[("1", "SAVE10", "x"), ("2", "SAVE10", "x")]);
+        let mut hung = run([200, 409], one.clone(), &[true]);
+        hung.answers = [
+            Answer::Error("no answer within 30s".into()),
+            Answer::Error("no answer within 30s".into()),
+        ];
+        let j = judge_it(
+            [hung, run([200, 409], one.clone(), &[true])],
+            run([200, 200], two.clone(), &[true]),
+            released(Release::SecondCopy),
+        );
+        assert_eq!(j.verdict, Verdict::Inconclusive, "{}", j.why);
+        let serial = [
+            run([200, 409], one.clone(), &[true]),
+            run([200, 409], one, &[true]),
+        ];
+        let j = judge_it(serial, run([200, 200], two, &[true]), Outcome::default());
+        assert_eq!(j.verdict, Verdict::Inconclusive, "{}", j.why);
+        assert!(j.why.contains("not proof"), "{}", j.why);
+        // The report shows the difference, but not as proof.
+        let md = markdown(&Report::new(vec![j]));
+        assert!(md.contains("**Differences seen (not proof)**"), "{md}");
+        assert!(!md.contains("**Proof**"), "{md}");
+    }
+
     #[test]
     fn a_bad_serial_run_is_inconclusive() {
         let s = state(&[("1", "SAFE10", "x")]);
@@ -1102,7 +1190,10 @@ mod tests {
              \x20  fix: Lock the row you read with SELECT ... FOR UPDATE, or check and write in \
              one statement (UPDATE ... WHERE <the check>).\n\
              2. inconclusive: POST /redeem?code=SAVE10  (table coupons): not attacked: why\n\
-             1 race bugs, 0 safe, 1 inconclusive\n"
+             1 race bugs, 0 safe, 1 inconclusive\n\
+             RESULT: InterLeave found 1 race bug. When two of these requests run at the same \
+             time, the app saves a wrong result: POST /redeem?code=SAVE10. Each bug comes with \
+             a likely fix.\n"
         );
         let md = markdown(&report);
         assert!(
@@ -1226,7 +1317,7 @@ mod tests {
         assert_eq!(report.findings[1].candidates, [4]);
         let text = summary(&report);
         assert!(
-            text.ends_with("2 race bugs (from 4 candidates), 0 safe, 0 inconclusive\n"),
+            text.contains("2 race bugs (from 4 candidates), 0 safe, 0 inconclusive\n"),
             "{text}"
         );
         assert!(
@@ -1236,6 +1327,17 @@ mod tests {
             "{text}"
         );
         assert!(markdown(&report).contains("### Bug 1: POST /redeem?code=SAVE10"));
+    }
+
+    #[test]
+    fn the_headline_says_the_result_in_plain_words() {
+        assert!(headline(&Report::new(vec![])).contains("nothing was tested"));
+        let skipped = FACTS.skipped("why");
+        let report = Report::new(vec![skipped]);
+        assert!(headline(&report).contains("1 of 1 risky spots could not be checked"));
+        assert!(
+            markdown(&report).starts_with("# InterLeave report\n\n**RESULT: no race bug proved")
+        );
     }
 
     /// Found by the attack on the diff: `pair_with` written on both requests

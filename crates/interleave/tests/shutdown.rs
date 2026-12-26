@@ -252,7 +252,15 @@ async fn a_signal_during_attack_exits_2() {
     let mut attack = Command::new(env!("CARGO_BIN_EXE_interleave"))
         .args(["attack", "--listen", "127.0.0.1:0", "--upstream"])
         .arg(upstream().to_string())
-        .args(["--db", "dbname=postgres", "--app", "127.0.0.1:9"])
+        // A real login: the guard and the claim run before the wait for the
+        // app (port 9 never answers), so the signal lands during that wait.
+        .arg("--db")
+        .arg(format!(
+            "host={} port={} user=postgres dbname=postgres",
+            upstream().ip(),
+            upstream().port()
+        ))
+        .args(["--app", "127.0.0.1:9"])
         .arg("--candidates")
         .arg(&candidates)
         .arg("--scenario")

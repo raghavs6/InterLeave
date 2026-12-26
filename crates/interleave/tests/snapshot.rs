@@ -11,6 +11,10 @@ use tokio_postgres::{Client, NoTls};
 
 const PG_ENV: &str = "INTERLEAVE_TEST_PG";
 
+/// Roles belong to the whole server, so a test that changes one could make
+/// another test's recover refuse its copy. Tests that call recover take turns.
+static ROLES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn upstream() -> SocketAddr {
     let value = std::env::var(PG_ENV)
         .unwrap_or_else(|_| panic!("{PG_ENV} is not set; see the top of tests/passthrough.rs"));
@@ -287,4 +291,231 @@ async fn invariants_are_true_only_for_true() {
         got[4].as_ref().is_err_and(|e| e.contains("nope")),
         "{got:?}"
     );
+}
+
+/// A run that was killed hard leaves the saved copy behind. The next run
+/// finds it, puts the start data back and removes the copy (D-144).
+#[tokio::test]
+async fn recover_puts_back_the_data_a_killed_run_left_changed() {
+    let _roles = ROLES.lock().await;
+    let db = "interleave_test_recover";
+    let app = fresh(db, "CREATE TABLE t (x int); INSERT INTO t VALUES (1);").await;
+    {
+        let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+        let _left = Snapshot::take(&side, Duration::from_secs(5))
+            .await
+            .expect("take");
+        app.batch_execute("DELETE FROM t; INSERT INTO t VALUES (7), (8);")
+            .await
+            .unwrap();
+        // The run dies here: no restore, no remove.
+    }
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    assert!(Snapshot::recover(&side).await.expect("recover"));
+    assert_eq!(
+        text(&app, "SELECT string_agg(x::text, ',') FROM t").await,
+        "1"
+    );
+    assert_eq!(
+        text(
+            &app,
+            "SELECT count(*)::text FROM pg_namespace WHERE nspname LIKE 'interleave_snapshot%'"
+        )
+        .await,
+        "0"
+    );
+    assert!(!Snapshot::recover(&side).await.expect("nothing to do"));
+}
+
+/// A run killed while it was still saving leaves `restore_sql` with no row.
+/// Nothing was changed yet, so recover does nothing and the next save works.
+#[tokio::test]
+async fn recover_skips_a_copy_that_was_never_finished() {
+    let _roles = ROLES.lock().await;
+    let db = "interleave_test_recover_half";
+    let app = fresh(
+        db,
+        "CREATE TABLE t (x int); INSERT INTO t VALUES (1);\
+         CREATE SCHEMA interleave_snapshot;\
+         CREATE TABLE interleave_snapshot.restore_sql (sql text NOT NULL);",
+    )
+    .await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    assert!(!Snapshot::recover(&side).await.expect("recover"));
+    let snapshot = Snapshot::take(&side, Duration::from_secs(5))
+        .await
+        .expect("take");
+    app.batch_execute("INSERT INTO t VALUES (2)").await.unwrap();
+    snapshot.restore(&side).await.expect("restore");
+    assert_eq!(
+        text(&app, "SELECT string_agg(x::text, ',') FROM t").await,
+        "1"
+    );
+}
+
+/// Only one run per database: a second claim fails while the first
+/// connection holds it, and works once that connection is gone.
+#[tokio::test]
+async fn a_second_run_on_the_same_database_is_refused() {
+    let db = "interleave_test_claim";
+    fresh(db, "CREATE TABLE t (x int);").await;
+    let first = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    first.claim().await.expect("first claim");
+    let second = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    let err = second.claim().await.expect_err("second claim");
+    assert!(err.contains("another InterLeave run"), "{err}");
+    drop(first);
+    // The lock goes with the session; give the server a moment to see it.
+    let mut ok = false;
+    for _ in 0..50 {
+        if second.claim().await.is_ok() {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ok, "the claim is free once the first run is gone");
+}
+
+/// A restore_sql table that no superuser owns is not run: its SQL would run
+/// with InterLeave's superuser rights.
+#[tokio::test]
+async fn recover_refuses_a_copy_no_superuser_made() {
+    let _roles = ROLES.lock().await;
+    let db = "interleave_test_recover_untrusted";
+    let app = fresh(
+        db,
+        "CREATE TABLE t (x int); INSERT INTO t VALUES (1);\
+         DO $$ BEGIN CREATE ROLE il_untrusted; EXCEPTION WHEN duplicate_object THEN NULL; END $$;\
+         CREATE SCHEMA interleave_snapshot AUTHORIZATION il_untrusted;\
+         CREATE TABLE interleave_snapshot.restore_sql (sql text NOT NULL);\
+         INSERT INTO interleave_snapshot.restore_sql VALUES ('DROP TABLE t');\
+         ALTER TABLE interleave_snapshot.restore_sql OWNER TO il_untrusted;",
+    )
+    .await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    let err = Snapshot::recover(&side).await.expect_err("untrusted");
+    assert!(err.contains("other roles can change it"), "{err}");
+    assert_eq!(text(&app, "SELECT x::text FROM t").await, "1");
+}
+
+/// A copy a superuser made, but that another role was granted the right to
+/// change, is not run either.
+#[tokio::test]
+async fn recover_refuses_a_copy_another_role_can_change() {
+    let _roles = ROLES.lock().await;
+    let db = "interleave_test_recover_granted";
+    let app = fresh(
+        db,
+        "CREATE TABLE t (x int); INSERT INTO t VALUES (1);\
+         DO $$ BEGIN CREATE ROLE il_untrusted; EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
+    )
+    .await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    let _left = Snapshot::take(&side, Duration::from_secs(5))
+        .await
+        .expect("take");
+    app.batch_execute(
+        "GRANT USAGE ON SCHEMA interleave_snapshot TO il_untrusted;\
+         GRANT UPDATE ON interleave_snapshot.restore_sql TO il_untrusted;",
+    )
+    .await
+    .unwrap();
+    let err = Snapshot::recover(&side).await.expect_err("granted");
+    assert!(err.contains("other roles can change it"), "{err}");
+    // A copy nobody else can change is trusted.
+    app.batch_execute("REVOKE UPDATE ON interleave_snapshot.restore_sql FROM il_untrusted;")
+        .await
+        .unwrap();
+    // A grant on the one column is enough to change the SQL, too.
+    app.batch_execute("GRANT UPDATE (sql) ON interleave_snapshot.restore_sql TO il_untrusted;")
+        .await
+        .unwrap();
+    let err = Snapshot::recover(&side).await.expect_err("column grant");
+    assert!(err.contains("other roles can change it"), "{err}");
+    app.batch_execute("REVOKE UPDATE (sql) ON interleave_snapshot.restore_sql FROM il_untrusted;")
+        .await
+        .unwrap();
+    // The saved rows count too: the SQL puts them back as a superuser.
+    app.batch_execute("GRANT UPDATE ON interleave_snapshot.t0 TO il_untrusted;")
+        .await
+        .unwrap();
+    let err = Snapshot::recover(&side).await.expect_err("data grant");
+    assert!(err.contains("other roles can change it"), "{err}");
+    app.batch_execute("REVOKE UPDATE ON interleave_snapshot.t0 FROM il_untrusted;")
+        .await
+        .unwrap();
+    // A role that can SET ROLE to pg_write_all_data can write it too, even
+    // without inheriting its rights.
+    app.batch_execute(
+        "ALTER ROLE il_untrusted NOINHERIT; GRANT pg_write_all_data TO il_untrusted;",
+    )
+    .await
+    .unwrap();
+    let err = Snapshot::recover(&side).await.expect_err("predefined role");
+    assert!(err.contains("other roles can change it"), "{err}");
+    app.batch_execute(
+        "REVOKE pg_write_all_data FROM il_untrusted; ALTER ROLE il_untrusted INHERIT;",
+    )
+    .await
+    .unwrap();
+    assert!(Snapshot::recover(&side).await.expect("trusted"));
+}
+
+#[tokio::test]
+async fn a_failed_put_back_leaves_the_sequences_alone() {
+    let _roles = ROLES.lock().await;
+    let db = "interleave_test_put_back_locked";
+    let app = fresh(
+        db,
+        "CREATE TABLE t (id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, x int);\
+         INSERT INTO t (x) VALUES (1);",
+    )
+    .await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    let snapshot = Snapshot::take(&side, Duration::from_millis(200))
+        .await
+        .expect("take");
+    app.batch_execute("INSERT INTO t (x) VALUES (2);")
+        .await
+        .unwrap();
+    // Another session reads the saved copy, so dropping it must wait and
+    // times out. Nothing may change: not the rows, not the sequence.
+    let reader = connect(&dsn("postgres", db)).await;
+    reader
+        .batch_execute("BEGIN; SELECT * FROM interleave_snapshot.restore_sql;")
+        .await
+        .unwrap();
+    snapshot
+        .restore_and_remove(&side)
+        .await
+        .expect_err("the drop waits for the reader");
+    assert_eq!(
+        text(&app, "SELECT x::text FROM t ORDER BY x").await,
+        "1 | 2"
+    );
+    app.batch_execute("INSERT INTO t (x) VALUES (3);")
+        .await
+        .expect("the sequence was not set back");
+    reader.batch_execute("ROLLBACK").await.unwrap();
+    // The saved SQL that recovery runs has the same order.
+    assert!(Snapshot::recover(&side).await.expect("recover"));
+    assert_eq!(text(&app, "SELECT x::text FROM t ORDER BY x").await, "1");
+}
+
+#[tokio::test]
+async fn size_counts_a_user_schema_that_only_looks_like_the_copy() {
+    let db = "interleave_test_size_names";
+    let _app = fresh(
+        db,
+        "CREATE TABLE small (x int); INSERT INTO small VALUES (1);\
+         CREATE SCHEMA interleave_snapshot_archive;\
+         CREATE TABLE interleave_snapshot_archive.big AS SELECT g FROM generate_series(1, 500) g;\
+         ANALYZE;",
+    )
+    .await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    let (_, rows, table) = side.size().await.expect("size");
+    assert_eq!(table, "big");
+    assert!(rows >= 500.0, "{rows}");
 }

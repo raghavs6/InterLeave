@@ -1,0 +1,61 @@
+# Release: on a tag like v0.2.0, build the interleave binary for Linux
+# (x86_64) and macOS (Apple silicon) and attach both to a GitHub release, so
+# people can use InterLeave without Rust, a C compiler or libclang (D-140).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+# Read-only by default; only the job that publishes can write.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --locked -p interleave
+      # The tag name comes in through env, never pasted into the script, so a
+      # tag cannot run as shell code.
+      - name: Pack
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="interleave-$TAG-$TARGET"
+          mkdir "$name"
+          cp target/release/interleave README.md LICENSE "$name/"
+          tar czf "$name.tar.gz" "$name"
+          echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.ASSET }}
+
+  release:
+    permissions:
+      contents: write
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: gh release create "$TAG" --repo "$REPO" --generate-notes interleave-*.tar.gz
