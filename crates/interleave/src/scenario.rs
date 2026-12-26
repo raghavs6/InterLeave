@@ -53,10 +53,17 @@ impl Request {
     /// For a GraphQL request, the operation it runs: the root field names of
     /// its query, such as `checkoutComplete` (D-152). Every GraphQL request
     /// goes to one URL, so this is what tells two of them apart. `None` if
-    /// the body is not a JSON object with a `query` string.
+    /// the body is not a JSON object with a `query` string that reads as a
+    /// GraphQL document.
     pub fn operation(&self) -> Option<String> {
-        let body: serde_json::Value = serde_json::from_str(&self.body).ok()?;
-        let fields = root_fields(body.get("query")?.as_str()?);
+        let bytes = self.body_bytes().ok()?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let query = body.get("query")?.as_str()?;
+        let name = body
+            .get("operationName")
+            .and_then(|n| n.as_str())
+            .filter(|n| !n.is_empty());
+        let fields = root_fields(query, name);
         (!fields.is_empty()).then(|| fields.join("+"))
     }
 
@@ -70,101 +77,239 @@ impl Request {
     }
 }
 
-/// The names of the root fields of the first operation in a GraphQL
-/// document (aliases are dropped). A small scan, not a full parser: it
-/// skips strings, comments and fragment definitions, and counts `{}` and
-/// `()` to know the depth.
-fn root_fields(query: &str) -> Vec<String> {
+/// A piece of a GraphQL document, for [`root_fields`]. Strings, commas
+/// and comments are dropped: only names and punctuation matter here.
+#[derive(Debug, PartialEq)]
+enum Token {
+    Name(String),
+    Spread,
+    Punct(char),
+}
+
+fn tokens(query: &str) -> Vec<Token> {
     let chars: Vec<char> = query.chars().collect();
-    let mut fields = Vec::new();
-    let (mut braces, mut parens, mut i) = (0usize, 0usize, 0usize);
-    // The words before the current top-level block, and whether that
-    // block is a fragment (skipped) or the operation.
-    let mut header = String::new();
-    let mut in_fragment = false;
-    let mut alias_next = false;
-    let mut after_spread = false;
+    let mut out = Vec::new();
+    let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         if c == '#' {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
-            continue;
-        }
-        if c == '"' {
+        } else if c == '"' {
             let block = chars[i..].starts_with(&['"', '"', '"']);
             i += if block { 3 } else { 1 };
             while i < chars.len() {
                 if chars[i] == '\\' {
                     i += 2;
-                    continue;
-                }
-                if block && chars[i..].starts_with(&['"', '"', '"']) {
+                } else if block && chars[i..].starts_with(&['"', '"', '"']) {
                     i += 3;
                     break;
-                }
-                if !block && chars[i] == '"' {
+                } else if !block && chars[i] == '"' {
                     i += 1;
                     break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        match c {
-            '(' => parens += 1,
-            ')' => parens = parens.saturating_sub(1),
-            '{' if parens == 0 => {
-                if braces == 0 {
-                    in_fragment = header.split_whitespace().next() == Some("fragment");
-                }
-                braces += 1;
-            }
-            '}' if parens == 0 => {
-                braces = braces.saturating_sub(1);
-                if braces == 0 {
-                    if !in_fragment && !fields.is_empty() {
-                        return fields;
-                    }
-                    header.clear();
-                }
-            }
-            '.' => after_spread = true,
-            ':' if braces == 1 && parens == 0 => alias_next = true,
-            _ if c.is_alphabetic() || c == '_' => {
-                let start = i;
-                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                } else {
                     i += 1;
                 }
-                let word: String = chars[start..i].iter().collect();
-                let is_on = word == "on";
-                if braces == 0 {
-                    header.push_str(&word);
-                    header.push(' ');
-                } else if braces == 1 && parens == 0 && !in_fragment {
-                    if after_spread {
-                        // `...F` or `... on Mutation`: not a field.
-                    } else if alias_next {
-                        // `alias: field`: the field replaces the alias.
-                        fields.pop();
-                        fields.push(word);
-                    } else {
-                        fields.push(word);
-                    }
-                    alias_next = false;
-                }
-                after_spread = after_spread && is_on;
-                continue;
             }
-            _ => {}
+        } else if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            out.push(Token::Name(chars[start..i].iter().collect()));
+        } else if chars[i..].starts_with(&['.', '.', '.']) {
+            out.push(Token::Spread);
+            i += 3;
+        } else {
+            if !c.is_whitespace() && c != ',' {
+                out.push(Token::Punct(c));
+            }
+            i += 1;
         }
-        if !c.is_whitespace() && c != '.' {
-            after_spread = false;
-        }
-        i += 1;
     }
-    if in_fragment { Vec::new() } else { fields }
+    out
+}
+
+/// A root selection: a field, or a spread of a named fragment.
+enum Item {
+    Field(String),
+    Fragment(String),
+}
+
+/// Reads a GraphQL document just far enough to find root fields. Not a
+/// full parser: it trusts that the app accepted the document.
+struct Doc<'a> {
+    t: &'a [Token],
+    i: usize,
+}
+
+impl Doc<'_> {
+    fn peek(&self) -> Option<&Token> {
+        self.t.get(self.i)
+    }
+
+    fn at(&self, c: char) -> bool {
+        self.peek() == Some(&Token::Punct(c))
+    }
+
+    fn name(&mut self) -> Option<String> {
+        match self.peek() {
+            Some(Token::Name(n)) => {
+                let n = n.clone();
+                self.i += 1;
+                Some(n)
+            }
+            _ => None,
+        }
+    }
+
+    /// Skips a balanced `(...)` or `{...}` if one starts here.
+    fn skip_group(&mut self, open: char, close: char) {
+        if !self.at(open) {
+            return;
+        }
+        let mut depth = 0usize;
+        while let Some(t) = self.peek() {
+            if *t == Token::Punct(open) {
+                depth += 1;
+            } else if *t == Token::Punct(close) {
+                depth -= 1;
+                if depth == 0 {
+                    self.i += 1;
+                    return;
+                }
+            }
+            self.i += 1;
+        }
+    }
+
+    /// Skips `@name(args)` directives.
+    fn skip_directives(&mut self) {
+        while self.at('@') {
+            self.i += 1;
+            self.name();
+            self.skip_group('(', ')');
+        }
+    }
+
+    /// The root items of the selection set that starts here.
+    fn selection_set(&mut self) -> Option<Vec<Item>> {
+        if !self.at('{') {
+            return None;
+        }
+        self.i += 1;
+        let mut items = Vec::new();
+        loop {
+            match self.peek()? {
+                Token::Punct('}') => {
+                    self.i += 1;
+                    return Some(items);
+                }
+                Token::Spread => {
+                    self.i += 1;
+                    match self.peek() {
+                        // `... on Type { }` or `... { }`: its fields are root fields.
+                        Some(Token::Name(n)) if n == "on" => {
+                            self.i += 1;
+                            self.name();
+                            self.skip_directives();
+                            items.extend(self.selection_set()?);
+                        }
+                        Some(Token::Name(_)) => {
+                            items.push(Item::Fragment(self.name()?));
+                            self.skip_directives();
+                        }
+                        _ => {
+                            self.skip_directives();
+                            items.extend(self.selection_set()?);
+                        }
+                    }
+                }
+                Token::Name(_) => {
+                    let mut field = self.name()?;
+                    if self.at(':') {
+                        self.i += 1;
+                        field = self.name()?;
+                    }
+                    self.skip_group('(', ')');
+                    self.skip_directives();
+                    self.skip_group('{', '}');
+                    items.push(Item::Field(field));
+                }
+                Token::Punct(_) => return None,
+            }
+        }
+    }
+}
+
+/// The names of the root fields of the operation named `name`, or of the
+/// first operation, with aliases dropped and fragments followed. Empty if
+/// the text does not read as a GraphQL document, such as a search query.
+fn root_fields(query: &str, name: Option<&str>) -> Vec<String> {
+    let t = tokens(query);
+    let mut doc = Doc { t: &t, i: 0 };
+    let mut operations: Vec<(Option<String>, Vec<Item>)> = Vec::new();
+    let mut fragments: Vec<(String, Vec<Item>)> = Vec::new();
+    while doc.peek().is_some() {
+        if doc.at('{') {
+            let Some(items) = doc.selection_set() else {
+                return Vec::new();
+            };
+            operations.push((None, items));
+            continue;
+        }
+        let Some(keyword) = doc.name() else {
+            return Vec::new();
+        };
+        match keyword.as_str() {
+            "query" | "mutation" | "subscription" => {
+                let op_name = doc.name();
+                doc.skip_group('(', ')');
+                doc.skip_directives();
+                let Some(items) = doc.selection_set() else {
+                    return Vec::new();
+                };
+                operations.push((op_name, items));
+            }
+            "fragment" => {
+                let (Some(f), Some(_on), Some(_type)) = (doc.name(), doc.name(), doc.name()) else {
+                    return Vec::new();
+                };
+                doc.skip_directives();
+                let Some(items) = doc.selection_set() else {
+                    return Vec::new();
+                };
+                fragments.push((f, items));
+            }
+            _ => return Vec::new(),
+        }
+    }
+    let chosen = match name {
+        Some(n) => operations.iter().find(|(o, _)| o.as_deref() == Some(n)),
+        None => operations.first(),
+    };
+    let mut fields = Vec::new();
+    if let Some((_, items)) = chosen {
+        expand(items, &fragments, 0, &mut fields);
+    }
+    fields
+}
+
+/// Adds the field names of `items`, following fragment spreads (a fragment
+/// that spreads itself stops after a few levels).
+fn expand(items: &[Item], fragments: &[(String, Vec<Item>)], depth: u8, out: &mut Vec<String>) {
+    for item in items {
+        match item {
+            Item::Field(f) => out.push(f.clone()),
+            Item::Fragment(name) if depth < 8 => {
+                if let Some((_, inner)) = fragments.iter().find(|(f, _)| f == name) {
+                    expand(inner, fragments, depth + 1, out);
+                }
+            }
+            Item::Fragment(_) => {}
+        }
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -430,6 +575,44 @@ mod tests {
         assert_eq!(op(r#"{"code":"SAVE10"}"#), None);
         assert_eq!(op("code=SAVE10"), None);
         assert_eq!(op(""), None);
+    }
+
+    #[test]
+    fn the_operation_follows_graphql_rules() {
+        let op = |body: &str| with_body(body).operation();
+        // operationName picks one of several operations.
+        assert_eq!(
+            op(r#"{"query":"mutation A { first } mutation B { second }","operationName":"B"}"#)
+                .as_deref(),
+            Some("second")
+        );
+        // Root fields through a named fragment and an inline fragment.
+        assert_eq!(
+            op(r#"{"query":"mutation { ...F } fragment F on Mutation { checkoutComplete(id: \"1\") { order { id } } }"}"#)
+                .as_deref(),
+            Some("checkoutComplete")
+        );
+        assert_eq!(
+            op(r#"{"query":"mutation { ... on Mutation { checkoutComplete { order { id } } } }"}"#)
+                .as_deref(),
+            Some("checkoutComplete")
+        );
+        // A directive is not a field.
+        assert_eq!(
+            op(r#"{"query":"mutation M @a { checkoutComplete(id: \"1\") @include(if: true) { order { id } } shop { name } }"}"#)
+                .as_deref(),
+            Some("checkoutComplete+shop")
+        );
+        // A search query is not GraphQL.
+        assert_eq!(op(r#"{"query":"title:{alpha TO omega}"}"#), None);
+    }
+
+    #[test]
+    fn the_operation_reads_a_hex_body() {
+        let mut r = with_body("");
+        r.body = r#"{"query":"{shop{name}}"}"#.bytes().map(|b| format!("{b:02x}")).collect();
+        r.body_hex = true;
+        assert_eq!(r.operation().as_deref(), Some("shop"));
     }
 
     #[test]

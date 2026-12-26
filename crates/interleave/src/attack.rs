@@ -79,6 +79,12 @@ pub async fn run(
             Ok((a, _)) => a.id,
             Err(_) => candidate.request,
         };
+        // A may be another request of the same shape (the one that names a
+        // pair), so the label comes from A, not from the candidate.
+        let a_label = match pair {
+            Ok((a, _)) => a.label(),
+            Err(_) => candidate.path.clone(),
+        };
         let b_label = match pair {
             Ok((a, b)) if a.id != b.id => Some((b.id, b.label())),
             _ => None,
@@ -88,7 +94,7 @@ pub async fn run(
             request: a_id,
             pair: b_label.as_ref().map(|(id, label)| (*id, label.as_str())),
             method: &candidate.method,
-            path: &candidate.path,
+            path: &a_label,
             table: &candidate.table,
             read: &candidate.read.sql,
             write: &candidate.write.sql,
