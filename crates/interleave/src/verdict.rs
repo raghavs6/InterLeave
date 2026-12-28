@@ -540,8 +540,8 @@ pub fn compare(first: &State, second: &State, gated: &State) -> (Vec<TableDiff>,
     (diffs, notes)
 }
 
-/// Whether column `i` holds Unix times from this run: every value is an
-/// integer that reads as seconds or milliseconds since 1970, and one is
+/// Whether column `i` holds Unix times from this run: every value set (not
+/// NULL or 0) is an integer that reads as seconds or milliseconds since 1970, and one is
 /// within a day of now. Apps like Gitea store times as integers, so Postgres
 /// cannot mark them as times; a write in the next second is no race (D-155).
 fn is_clock(states: [&Rows; 3], i: usize) -> bool {
@@ -553,8 +553,10 @@ fn is_clock(states: [&Rows; 3], i: usize) -> bool {
     let mut recent = false;
     for rows in states {
         for row in &rows.rows {
-            let Some(value) = row.get(i).and_then(|v| v.as_deref()) else {
-                continue;
+            // NULL or 0: no time set (Gitea writes 0 for "not closed yet").
+            let value = match row.get(i).and_then(|v| v.as_deref()) {
+                None | Some("0") => continue,
+                Some(value) => value,
             };
             let secs = match value.parse::<u64>() {
                 Ok(n) if (1_000_000_000..10_000_000_000).contains(&n) => n,
@@ -1046,6 +1048,10 @@ mod tests {
         let (t0, t1) = (now.to_string(), (now + 1).to_string());
         let s = state(&[("1", "SAFE10", &t0)]);
         let g = state(&[("1", "SAFE10", &t1)]);
+        assert_eq!(compare(&s, &s, &g).0, vec![]);
+        // 0 means "not set" (Gitea's `closed_unix` of an open issue).
+        let s = state(&[("1", "SAFE10", &t0), ("2", "OPEN", "0")]);
+        let g = state(&[("1", "SAFE10", &t1), ("2", "OPEN", "0")]);
         assert_eq!(compare(&s, &s, &g).0, vec![]);
         // In milliseconds too.
         let (m0, m1) = ((now * 1000).to_string(), (now * 1000 + 7).to_string());
