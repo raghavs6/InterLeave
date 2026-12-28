@@ -5,7 +5,7 @@
 //! database work is in `snapshot.rs`, the requests in `attack.rs`.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -490,8 +490,9 @@ fn sorted(answers: &[Answer; 2]) -> Vec<String> {
 /// Compare the gated state with the first serial state, table by table
 /// (D-122). Ignored: unstable columns (from a sequence, or a timestamp: a
 /// `now()` rounded to seconds can match in both serial runs and still differ
-/// in the gated run), and columns whose values differ between the two serial
-/// runs (noise, like `gen_random_uuid()`).
+/// in the gated run), integer Unix times from this run (D-155), and columns
+/// whose values differ between the two serial runs (noise, like
+/// `gen_random_uuid()`).
 /// A table whose row count differs between the serial runs is not compared.
 pub fn compare(first: &State, second: &State, gated: &State) -> (Vec<TableDiff>, Vec<String>) {
     let mut diffs = Vec::new();
@@ -515,6 +516,7 @@ pub fn compare(first: &State, second: &State, gated: &State) -> (Vec<TableDiff>,
             .filter(|&i| {
                 !s1.unstable.get(i).copied().unwrap_or(false)
                     && column_values(s1, i) == column_values(s2, i)
+                    && !is_clock([s1, s2, g], i)
             })
             .collect();
         let ignored_columns = (0..s1.columns.len())
@@ -536,6 +538,33 @@ pub fn compare(first: &State, second: &State, gated: &State) -> (Vec<TableDiff>,
         });
     }
     (diffs, notes)
+}
+
+/// Whether column `i` holds Unix times from this run: every value is an
+/// integer that reads as seconds or milliseconds since 1970, and one is
+/// within a day of now. Apps like Gitea store times as integers, so Postgres
+/// cannot mark them as times; a write in the next second is no race (D-155).
+fn is_clock(states: [&Rows; 3], i: usize) -> bool {
+    const DAY: u64 = 86_400;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut recent = false;
+    for rows in states {
+        for row in &rows.rows {
+            let Some(value) = row.get(i).and_then(|v| v.as_deref()) else {
+                continue;
+            };
+            let secs = match value.parse::<u64>() {
+                Ok(n) if (1_000_000_000..10_000_000_000).contains(&n) => n,
+                Ok(n) if (1_000_000_000_000..10_000_000_000_000).contains(&n) => n / 1000,
+                _ => return false,
+            };
+            recent |= secs.abs_diff(now) <= DAY;
+        }
+    }
+    recent
 }
 
 /// Column `i`'s values, as a sorted list (the order of rows means nothing).
@@ -1003,6 +1032,34 @@ mod tests {
             st.tables.get_mut("redemptions").expect("table").unstable = vec![true, false, true];
         }
         assert_eq!(compare(&s, &s, &g).0, vec![]);
+    }
+
+    #[test]
+    fn a_unix_time_column_is_ignored() {
+        // Gitea keeps times as integer seconds (`created_unix`), so Postgres
+        // cannot say they are times. Both serial runs fell in one second, the
+        // gated run in the next. Without the clock rule this is a race (D-155).
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let (t0, t1) = (now.to_string(), (now + 1).to_string());
+        let s = state(&[("1", "SAFE10", &t0)]);
+        let g = state(&[("1", "SAFE10", &t1)]);
+        assert_eq!(compare(&s, &s, &g).0, vec![]);
+        // In milliseconds too.
+        let (m0, m1) = ((now * 1000).to_string(), (now * 1000 + 7).to_string());
+        let s = state(&[("1", "SAFE10", &m0)]);
+        let g = state(&[("1", "SAFE10", &m1)]);
+        assert_eq!(compare(&s, &s, &g).0, vec![]);
+    }
+
+    #[test]
+    fn a_big_number_far_from_now_is_still_compared() {
+        // 1000000000 is a Unix time in 2001: not from this run, so it is data.
+        let s = state(&[("1", "A", "1000000000")]);
+        let g = state(&[("1", "A", "1000000001")]);
+        assert_eq!(compare(&s, &s, &g).0.len(), 1);
     }
 
     #[test]
