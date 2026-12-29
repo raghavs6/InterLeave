@@ -16,10 +16,11 @@ use pg_query::protobuf::{LockClauseStrength, a_const};
 use pg_query::{Node, NodeEnum, NodeRef};
 use serde::{Deserialize, Serialize};
 
-use crate::scenario::Scenario;
+use crate::scenario::{Request, Scenario};
 
 /// The `candidates.json` format version. Bump it when a field changes meaning.
-pub const VERSION: u32 = 2;
+/// 3: `path` names the GraphQL operation too (D-152).
+pub const VERSION: u32 = 3;
 
 /// The fields of a `trace.jsonl` line that the analyzer uses (D-049, D-090).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -72,6 +73,8 @@ pub struct Candidate {
     /// Every recorded request with the same SQL shape, this one first (D-107).
     pub same_shape: Vec<u64>,
     pub method: String,
+    /// The request's path, for people: with the GraphQL operation after it,
+    /// such as `/graphql/ checkoutComplete` (D-152).
     pub path: String,
     pub table: String,
     /// The hold point: the last read of `table` before the first write (D-110).
@@ -419,7 +422,7 @@ pub fn analyze(trace: &[TraceLine], scenario: &Scenario) -> Candidates {
             skipped.no_scenario.push(*id);
             continue;
         };
-        let shape = shape_of(&request.method, steps);
+        let shape = shape_of(request, steps);
         if let Some((_, ids, _)) = shapes.iter_mut().find(|(s, _, _)| *s == shape) {
             ids.push(*id);
             continue;
@@ -430,7 +433,8 @@ pub fn analyze(trace: &[TraceLine], scenario: &Scenario) -> Candidates {
                 request: *id,
                 same_shape: Vec::new(),
                 method: request.method.clone(),
-                path: request.path.clone(),
+                // With the GraphQL operation, if any (D-152).
+                path: request.label(),
                 table,
                 read,
                 write,
@@ -457,11 +461,17 @@ pub fn analyze(trace: &[TraceLine], scenario: &Scenario) -> Candidates {
     }
 }
 
-/// The method, then one entry per line: its fingerprint and the isolation
+/// The method, the GraphQL operation (empty if none), then one entry per
+/// line: its fingerprint and the isolation
 /// level it sets (a fingerprint ignores constants, and the level is one).
 /// A line that did not parse is compared by its text.
-fn shape_of(method: &str, steps: &[Step]) -> Vec<String> {
-    let mut shape = vec![method.to_owned()];
+fn shape_of(request: &Request, steps: &[Step]) -> Vec<String> {
+    // The GraphQL operation is part of the shape: two operations that send
+    // the same SQL are still two requests to check (D-152).
+    let mut shape = vec![
+        request.method.clone(),
+        request.operation().unwrap_or_default(),
+    ];
     shape.extend(steps.iter().map(|s| match &s.parsed {
         Some(p) => format!("{} {:?}", p.fingerprint, p.isolation),
         None => format!("unparsed {}", s.line.sql),
@@ -883,6 +893,38 @@ mod tests {
             .map(|c| (c.request, c.same_shape.clone()))
             .collect();
         assert_eq!(got, vec![(1, vec![1, 2, 3]), (4, vec![4])]);
+    }
+
+    #[test]
+    fn graphql_operations_split_shapes() {
+        // Same SQL, but two GraphQL operations: two candidates (D-152).
+        let mut lines = Vec::new();
+        for id in [1, 2, 3] {
+            lines.extend(REDEEM.map(|sql| (Some(id), sql)));
+        }
+        let t = trace(&lines);
+        let gql = |id: u64, field: &str, code: &str| Request {
+            body: format!(r#"{{"query":"mutation {{ {field}(code: \"{code}\") {{ ok }} }}"}}"#),
+            ..request(id, "POST", "/graphql/")
+        };
+        let s = scenario(vec![
+            gql(1, "redeem", "A"),
+            gql(2, "redeemGift", "A"),
+            gql(3, "redeem", "B"),
+        ]);
+        let out = analyze(&t, &s);
+        let got: Vec<_> = out
+            .candidates
+            .iter()
+            .map(|c| (c.path.clone(), c.same_shape.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("/graphql/ redeem".to_string(), vec![1, 3]),
+                ("/graphql/ redeemGift".to_string(), vec![2]),
+            ]
+        );
     }
 
     #[test]

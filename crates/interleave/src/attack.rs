@@ -79,15 +79,22 @@ pub async fn run(
             Ok((a, _)) => a.id,
             Err(_) => candidate.request,
         };
+        // A may be another request of the same shape (the one that names a
+        // pair), so the label comes from A, not from the candidate.
+        let a_label = match pair {
+            Ok((a, _)) => a.label(),
+            Err(_) => candidate.path.clone(),
+        };
+        let b_label = match pair {
+            Ok((a, b)) if a.id != b.id => Some((b.id, b.label())),
+            _ => None,
+        };
         let facts = Facts {
             number,
             request: a_id,
-            pair: match pair {
-                Ok((a, b)) if a.id != b.id => Some((b.id, b.path.as_str())),
-                _ => None,
-            },
+            pair: b_label.as_ref().map(|(id, label)| (*id, label.as_str())),
             method: &candidate.method,
-            path: &candidate.path,
+            path: &a_label,
             table: &candidate.table,
             read: &candidate.read.sql,
             write: &candidate.write.sql,
@@ -118,8 +125,9 @@ pub async fn run(
                 // the same route with other values, if one was recorded (D-139).
                 match sibling(scenario, a) {
                     Some(s) if a.id == b.id && copies.verdict != Verdict::Race => {
+                        let s_label = s.label();
                         let facts = Facts {
-                            pair: Some((s.id, s.path.as_str())),
+                            pair: Some((s.id, s_label.as_str())),
                             ..facts
                         };
                         let first = a.id.min(s.id);
@@ -268,15 +276,22 @@ fn route(path: &str) -> String {
 /// Another recorded request to pair with `a` when no pair is named (D-139):
 /// the first one with the same method and route but another path or body,
 /// such as `/oncall/leave?doctor=2` for `/oncall/leave?doctor=1`, or the
-/// checkout of another cart. Two copies of one request cannot race when the
+/// checkout of another cart. For GraphQL, where every request has one
+/// route, the operation must match too (D-152). Two copies of one request cannot race when the
 /// app locks the request itself, or when the bug needs two rows.
 fn sibling<'a>(scenario: &'a Scenario, a: &scenario::Request) -> Option<&'a scenario::Request> {
     let a_route = route(&a.path);
+    let a_graphql = a.graphql();
+    // A GraphQL request whose operation is unknown has no safe sibling.
+    if a_graphql == scenario::Graphql::Unread {
+        return None;
+    }
     scenario.requests.iter().find(|r| {
         r.id != a.id
             && r.method == a.method
             && (r.path != a.path || r.body != a.body || r.body_hex != a.body_hex)
             && route(&r.path) == a_route
+            && r.graphql() == a_graphql
     })
 }
 
@@ -476,5 +491,51 @@ mod tests {
         assert_eq!(find(2), None);
         // The same path with another body counts.
         assert_eq!(find(6), Some(7));
+    }
+
+    #[test]
+    fn graphql_siblings_run_the_same_operation() {
+        // Every GraphQL request is POST /graphql/; only the operation tells
+        // them apart (D-152).
+        let complete = |c: &str| {
+            format!(
+                r#"{{"query":"mutation Complete($id: ID!){{ checkoutComplete(id:$id){{ order{{id}} }} }}","variables":{{"id":"{c}"}}}}"#
+            )
+        };
+        let promo = r#"{"query":"mutation { checkoutAddPromoCode(id:\"c1\", promoCode:\"X\"){ errors{field} } }"}"#;
+        let mut scenario = Scenario::new("127.0.0.1:8000".into());
+        scenario.requests = vec![
+            request(1, "POST", "/graphql/", &complete("c1")),
+            request(2, "POST", "/graphql/", promo),
+            request(3, "POST", "/graphql/", &complete("c2")),
+        ];
+        let find = |id: u64| sibling(&scenario, &scenario.requests[id as usize - 1]).map(|r| r.id);
+        assert_eq!(find(1), Some(3));
+        assert_eq!(find(2), None);
+    }
+
+    #[test]
+    fn an_unreadable_graphql_request_gets_no_automatic_sibling() {
+        // Too deeply nested to read: the operation is unknown, so two such
+        // requests must not pair by route alone (D-152).
+        let deep = |field: &str| {
+            let q = format!(
+                "mutation {{ {}{field} {} }}",
+                "... on Mutation { ".repeat(70),
+                "}".repeat(70)
+            );
+            serde_json::json!({ "query": q }).to_string()
+        };
+        let mut scenario = Scenario::new("127.0.0.1:8000".into());
+        scenario.requests = vec![
+            request(1, "POST", "/graphql/", &deep("first")),
+            request(2, "POST", "/graphql/", &deep("second")),
+            request(3, "POST", "/search", r#"{"query":"title:{a TO b}"}"#),
+            request(4, "POST", "/search", r#"{"query":"title:{c TO d}"}"#),
+        ];
+        let find = |id: u64| sibling(&scenario, &scenario.requests[id as usize - 1]).map(|r| r.id);
+        assert_eq!(find(1), None);
+        // A body that is not GraphQL still pairs by route.
+        assert_eq!(find(3), Some(4));
     }
 }
