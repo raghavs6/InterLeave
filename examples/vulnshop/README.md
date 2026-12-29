@@ -8,6 +8,7 @@ A tiny shop app with race bugs planted on purpose. It is the test target for Int
 pip install -r requirements.txt
 
 export PGHOST=127.0.0.1 PGPORT=55432 PGUSER=postgres   # the repo's docker-compose.test.yml; PGPORT=5432 for your own local Postgres
+# The manual steps on this page use several terminals: run this export in each one.
 # Start the proxy (from the repo root), then the app, pointed at the proxy:
 cargo run -p interleave -- proxy --listen 127.0.0.1:6432 --upstream 127.0.0.1:$PGPORT
 python reset.py --template        # build vulnshop_template and a fresh vulnshop (direct to Postgres)
