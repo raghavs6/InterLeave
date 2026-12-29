@@ -7,8 +7,9 @@ A tiny shop app with race bugs planted on purpose. It is the test target for Int
 ```sh
 pip install -r requirements.txt
 
+# PGPORT is your test Postgres's port (55432 for the repo's docker-compose.test.yml).
 # Start the proxy (from the repo root), then the app, pointed at the proxy:
-cargo run -p interleave -- proxy --listen 127.0.0.1:6432 --upstream 127.0.0.1:5432
+cargo run -p interleave -- proxy --listen 127.0.0.1:6432 --upstream 127.0.0.1:$PGPORT
 python reset.py --template        # build vulnshop_template and a fresh vulnshop (direct to Postgres)
 DATABASE_URL=postgresql://postgres@127.0.0.1:6432/vulnshop uvicorn app:app --port 8000
 
@@ -47,7 +48,7 @@ InterLeave starts the app, records the requests that `record_demo.py` sends, and
 
 ```sh
 python reset.py --template        # start from the seed state
-cargo run -p interleave -- record --listen 127.0.0.1:6432 --upstream 127.0.0.1:5432 \
+cargo run -p interleave -- record --listen 127.0.0.1:6432 --upstream 127.0.0.1:$PGPORT \
     --app 127.0.0.1:8000 --http-listen 127.0.0.1:8080
 DATABASE_URL=postgresql://postgres@127.0.0.1:6432/vulnshop uvicorn app:app --port 8000
 python record_demo.py --url http://127.0.0.1:8080
@@ -63,8 +64,8 @@ python record_demo.py --url http://127.0.0.1:8080
 # Add the invariants to scenario.yaml (copy them from scenario.example.yaml), then:
 cargo run -p interleave -- analyze             # writes candidates.json
 python reset.py --template                     # the recording used up the coupons and stock
-cargo run -p interleave -- attack --listen 127.0.0.1:6432 --upstream 127.0.0.1:5432 \
-    --app 127.0.0.1:8000 --db "host=127.0.0.1 port=5432 user=postgres dbname=vulnshop"
+cargo run -p interleave -- attack --listen 127.0.0.1:6432 --upstream 127.0.0.1:$PGPORT \
+    --app 127.0.0.1:8000 --db "host=127.0.0.1 port=$PGPORT user=postgres dbname=vulnshop"
 DATABASE_URL=postgresql://postgres@127.0.0.1:6432/vulnshop uvicorn app:app --port 8000
 # attack prints one verdict per candidate, writes report.md and report.json,
 # puts the data back as it found it, and exits 1: /redeem, /buy, /transfer and
