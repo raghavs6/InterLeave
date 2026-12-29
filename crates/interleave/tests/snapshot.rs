@@ -519,3 +519,37 @@ async fn size_counts_a_user_schema_that_only_looks_like_the_copy() {
     assert_eq!(table, "big");
     assert!(rows >= 500.0, "{rows}");
 }
+
+/// A live app reads two tables while the reset locks them one by one, in
+/// another order. Postgres breaks the deadlock by failing one side; when that
+/// is the reset, it tries again (D-154) instead of stopping the whole run.
+#[tokio::test]
+async fn a_reset_that_loses_a_deadlock_tries_again() {
+    let db = "interleave_test_deadlock";
+    let app = fresh(
+        db,
+        "CREATE TABLE a (x int); CREATE TABLE b (x int); INSERT INTO a VALUES (1); INSERT INTO b VALUES (1);",
+    )
+    .await;
+    let side = Db::connect(&dsn("postgres", db)).await.expect("connect");
+    // Longer than deadlock_timeout (1 s), so the deadlock is found first.
+    let snapshot = Snapshot::take(&side, Duration::from_secs(5))
+        .await
+        .expect("take");
+    app.batch_execute("INSERT INTO a VALUES (2)").await.unwrap();
+    app.batch_execute("BEGIN; SELECT * FROM b;").await.unwrap();
+    // The reset locks a, then waits for b.
+    let reset = tokio::spawn(async move { snapshot.restore(&side).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The app now waits for a: a deadlock. The reset waited first, so its
+    // check runs first and Postgres fails the reset.
+    app.batch_execute("SELECT * FROM a; COMMIT;").await.unwrap();
+    reset
+        .await
+        .unwrap()
+        .expect("the reset tries again and succeeds");
+    assert_eq!(
+        text(&app, "SELECT string_agg(x::text, ',') FROM a").await,
+        "1"
+    );
+}
