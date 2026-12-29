@@ -18,8 +18,10 @@ curl localhost:8000/health    # {"ok":true}; trace.jsonl shows BEGIN, SELECT 1, 
 ## The short way: `interleave run`
 
 ```sh
+docker compose -f ../../docker-compose.test.yml up -d --wait   # a test Postgres on port 55432
+export PGHOST=127.0.0.1 PGPORT=55432 PGUSER=postgres           # or PGPORT=5432 for your own local Postgres
 pip install -r requirements.txt
-python reset.py --template        # build the vulnshop database (needs Postgres on 127.0.0.1:5432)
+python reset.py --template        # build the vulnshop database
 interleave run                    # reads interleave.yaml in this folder
 ```
 
