@@ -521,11 +521,19 @@ impl Snapshot {
 
     /// Put the start data back, in one transaction.
     pub async fn restore(&self, db: &Db) -> Result<(), String> {
-        db.client
-            .simple_query(&format!("{}{}", self.rows, self.sequences))
-            .await
-            .map(|_| ())
-            .map_err(|e| format!("cannot reset the data: {}", db_error(&e)))
+        let sql = format!("{}{}", self.rows, self.sequences);
+        // The reset locks every table, one by one, while the app may still
+        // read some (a background job, work left from the last request). When
+        // the two wait for each other, Postgres fails one side. If that is the
+        // reset, its transaction changed nothing, so it tries again (D-154).
+        let mut tries = 1;
+        loop {
+            match db.client.simple_query(&sql).await {
+                Ok(_) => return Ok(()),
+                Err(e) if tries < DEADLOCK_TRIES && is_deadlock(&e) => tries += 1,
+                Err(e) => return Err(format!("cannot reset the data: {}", db_error(&e))),
+            }
+        }
     }
 
     /// Put the start data back and drop the saved copy, in one transaction,
@@ -619,6 +627,13 @@ fn first_value(messages: &[SimpleQueryMessage]) -> Option<&str> {
 }
 
 /// Postgres's own message, not tokio-postgres's "db error" wrapper.
+/// How many times a reset runs before a deadlock stops the run (D-154).
+const DEADLOCK_TRIES: u32 = 5;
+
+fn is_deadlock(e: &tokio_postgres::Error) -> bool {
+    e.code() == Some(&tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED)
+}
+
 fn db_error(e: &tokio_postgres::Error) -> String {
     match e.as_db_error() {
         Some(db) => format!("{} ({})", db.message(), db.code().code()),
