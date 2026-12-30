@@ -1,12 +1,15 @@
 # InterLeave settings for vulnshop. From this folder:
+#   export PGHOST=127.0.0.1 PGPORT=55432 PGUSER=postgres   # the Postgres to use
 #   pip install -r requirements.txt
 #   python reset.py --template
 #   interleave run
 # Test database only: InterLeave changes its data on purpose.
 version: 1
 
-# vulnshop's database, as the postgres superuser.
-database: postgresql://postgres@127.0.0.1:5432/vulnshop
+# vulnshop's database, as the postgres superuser. ${PGPORT} is read from the
+# environment: 55432 for the repo's docker-compose.test.yml, 5432 for a usual
+# local Postgres.
+database: postgresql://postgres@127.0.0.1:${PGPORT}/vulnshop
 
 app:
   # InterLeave sets DATABASE_URL to its proxy; app.py reads it.

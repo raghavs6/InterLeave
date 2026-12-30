@@ -50,7 +50,7 @@ A new choice found while building: make it, log it, and point it out in the brie
 
 ## Tests
 
-- Real Postgres (16 to 18) and real drivers (psql, pgbench, psycopg, later pgx and Prisma), never mocks. *Why:* a mock hides exactly the protocol bugs we need to catch. ORMs use the extended protocol, so test it.
+- Real Postgres (14 to 18; CI runs 15 and 18, D-158) and real drivers (psql, pgbench, psycopg, later pgx and Prisma), never mocks. *Why:* a mock hides exactly the protocol bugs we need to catch. ORMs use the extended protocol, so test it.
 - Gate timing tests use `tokio::time::pause()` or injected time, not real sleeps.
 - Each planted bug in `examples/vulnshop` has a safe twin. Target: every planted bug found, nothing reported on a twin.
 - Benchmarks: 5 runs per configuration, report average and range; a difference counts only if the ranges do not overlap. Gated results are reported next to ungated ones at a named start spread (D-073).

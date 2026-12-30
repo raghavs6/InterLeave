@@ -20,11 +20,18 @@ jobs:
     # Pinned, not ubuntu-latest: the image ships the psql and pgbench the tests call.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # The oldest and the newest Postgres that the Postgres project still
+    # supports (D-158). Versions between them work too; docs/limitations.md
+    # lists what was tested by hand.
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["15", "18"]
 
     services:
       # Same setup as docker-compose.test.yml: a throwaway test database on port 55432.
       postgres:
-        image: postgres:16
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:

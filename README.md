@@ -1,28 +1,71 @@
 # InterLeave
 
-InterLeave finds race bugs in web backends that use Postgres. It makes each bug happen on every run, not one run in 50. You do not change your app's code.
+InterLeave finds race bugs in web backends that use Postgres. It makes each bug happen on every run, not one run in 50, and proves it. You do not change your app's code: you change only its database port.
+
+![interleave run on the example shop app: it records 10 requests, attacks 7 suspects, and finds 4 race bugs with proof and a likely fix](docs/images/demo.gif)
 
 ## The problem
 
 A shop app has a coupon, `SAVE10`, that a customer can use one time only. The redeem request reads the coupon ("is it used?"), sees "no", and then saves the redemption. If two requests read at the same moment, both see "no". The coupon is used two times.
 
-Tests rarely catch this. The bad timing is a few milliseconds wide, so it happens only sometimes.
+The same pattern oversells stock, makes balances go below zero, and lets a user go past a quota. Tests rarely catch it: the bad timing is a few milliseconds wide, so it happens only sometimes, and a test that fails sometimes gets called "flaky" and ignored. In the example app, two requests that start at exactly the same moment hit the bug almost every time, but real requests arrive milliseconds apart: with their start times spread over 0 to 100 ms, each bug shows up in only 6 to 8 of 200 tries ([measured](docs/phase2/step7-baseline.md)).
 
-## The solution
+## How it works
 
-InterLeave is a proxy: a middleman between your app and Postgres. Your app connects to InterLeave as if it is the database. You change only the database port.
+InterLeave is a proxy: a middleman between your app and Postgres. Your app connects to InterLeave as if it is the database.
 
 Because it sits in the middle, InterLeave can hold one transaction. It holds request A right after its read, and lets request B read too. Now both requests have seen "not used". The bug happens every time.
 
-If your code is safe (for example it uses `SELECT ... FOR UPDATE`), request B waits for A's lock. InterLeave sees the wait and lets A go.
+If your code is safe (for example it uses `SELECT ... FOR UPDATE`), request B waits for A's lock. InterLeave sees the wait and lets A go. So a safe endpoint is called safe, and a test never hangs.
+
+InterLeave says "race bug" only with proof: an invariant you wrote broke, or the data differs from every order of running the two requests one after the other. Each report names the endpoint, the read, the write and a likely fix.
 
 **Use a test database only. Never point InterLeave at production.**
 
-## Quick start
+## Try it in two minutes
+
+This runs InterLeave on [vulnshop](examples/vulnshop), a small shop app with 4 race bugs planted on purpose, and a fixed twin of each. You need git, Docker and Python 3.10 or newer, on Linux (x86_64) or macOS (Apple silicon).
+
+```sh
+# 1. Get InterLeave.
+T=x86_64-unknown-linux-gnu        # on a Mac with Apple silicon: T=aarch64-apple-darwin
+curl -fsSL https://github.com/raghavs6/interleave/releases/latest/download/interleave-$T.tar.gz | tar xz
+export PATH="$PWD/interleave-$T:$PATH"
+
+# 2. Get the example, and start a throwaway test Postgres on port 55432.
+git clone --depth 1 https://github.com/raghavs6/interleave
+cd interleave
+docker compose -f docker-compose.test.yml up -d --wait
+
+# 3. Set up the example app and its database.
+cd examples/vulnshop
+export PGHOST=127.0.0.1 PGPORT=55432 PGUSER=postgres
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+python reset.py --template
+
+# 4. Find the bugs.
+interleave run
+```
+
+On another system, or before the first release is out, build step 1 from source instead (needs Rust, a C compiler and libclang; it takes a few minutes): `cargo install --locked --git https://github.com/raghavs6/interleave interleave`.
+
+InterLeave starts the app, records the 10 requests that `record_demo.py` sends, finds 7 suspects, and attacks each one. It takes about 5 seconds and ends with:
+
+```text
+4 race bugs, 3 safe, 0 inconclusive
+RESULT: InterLeave found 4 race bugs. When two of these requests run at the same time, the app saves a wrong result: POST /redeem?code=SAVE10; POST /buy?product=1; POST /transfer?src=1&dst=2&amount=60; POST /oncall/leave?doctor=1, paired with request 9 (/oncall/leave?doctor=2). Each bug comes with a likely fix.
+```
+
+The exit code is 1, because it proved a race bug. The full report is in `interleave-out/report.md`. Run it again: you get the same 4 bugs every time. Look at [app.py](examples/vulnshop/app.py) to see each bug and its fix side by side.
+
+When you are done: `docker compose -f docker-compose.test.yml down` (from the repo root) removes the test Postgres.
+
+## Use it on your app
 
 You need your app, a Postgres **test** database, and a way to send your app some requests (API tests, a script, or curl).
 
-**1. Install.** Build it (needs Rust, a C compiler and libclang), or download a binary from the [releases](https://github.com/raghavs6/interleave/releases) page once one is published:
+**1. Install.** Download the binary as in step 1 of [Try it in two minutes](#try-it-in-two-minutes), or build it from source (needs Rust, a C compiler and libclang):
 
 ```sh
 cargo install --locked --git https://github.com/raghavs6/interleave interleave
@@ -65,7 +108,18 @@ interleave run
 
 InterLeave starts your app, records the requests, finds the suspects, and attacks each one. It prints one line per suspect and ends with one plain sentence, such as `RESULT: InterLeave found 1 race bug. When two of these requests run at the same time, the app saves a wrong result: POST /redeem`. It writes `interleave-out/report.md`, and puts your data back the way it found it. The exit code is 1 if it proved a race bug, 0 if not, and 2 if something went wrong, so `interleave run` works as a CI step.
 
-A complete example is in [examples/vulnshop](examples/vulnshop): `interleave run` there finds all 4 planted bugs, calls 3 fixed twins safe, and does not even list the fourth (it has no read-then-write).
+The [vulnshop settings](examples/vulnshop/interleave.yaml) are a complete, working `interleave.yaml` to copy from.
+
+## What it supports
+
+- **Postgres 14 to 18.** Postgres only: InterLeave reads Postgres's wire protocol.
+- **Any language or ORM** with a normal Postgres driver. Tried on Python (Django, FastAPI), Node.js (MikroORM, Prisma), Go and Ruby on Rails apps.
+- **HTTP/1.1 apps** (REST or GraphQL) that start from one command and read `DATABASE_URL`.
+- **Linux and macOS.** Not Windows.
+
+It finds bugs between **two** requests that read, then write, the same data in Postgres. It does not find races in caches, queues or background jobs, or bugs that need three requests at once. It can give false alarms when data differs for another reason, such as job queue tables, so check each finding, and write invariants for strong proof.
+
+[docs/limitations.md](docs/limitations.md) lists every limit, how each support claim was tested, and what to do when the answer is "inconclusive".
 
 ## Safety
 
@@ -76,7 +130,7 @@ InterLeave changes your data on purpose, many times. These guards keep that away
 - **Use test keys.** Recorded requests are replayed many times. If your app sends email, SMS or payments, start it with test or sandbox keys, never live ones.
 - **Secrets stay out of git.** The out folder holds request bodies and login tokens, so InterLeave puts a `.gitignore` in it. It does not when the folder already has a `.gitignore` or is your current folder; then make sure git ignores the recordings yourself. Use `${NAME}` in `database:` for the password.
 
-## Architecture
+## The four steps
 
 ![InterLeave architecture: the app talks to Postgres through the InterLeave proxy, which runs three steps: record, analyze, attack](docs/images/architecture.svg)
 
