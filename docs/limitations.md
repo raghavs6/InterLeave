@@ -38,11 +38,13 @@ InterLeave sits between your app and Postgres, so the app's language and ORM do 
 |---|---|---|
 | `examples/vulnshop` | Python, FastAPI, psycopg 3 | 4 planted race bugs found, 3 safe twins called safe, every run |
 | Medusa 2.12.2 | Node.js, MikroORM | Found the known promo code race (CVE-2025-69871); 2.18.0, which fixes it, comes out clean |
-| Saleor | Python, Django | Found a voucher usage limit race |
-| Gitea | Go | Found 7 races (repo limit, pin limit, counters, duplicate assignee, stopwatches), plus 1 false alarm (see below) |
-| Mastodon | Ruby on Rails | Found 3 races (invite use limit, featured tags, pinned posts) |
+| Saleor | Python, Django | Ran end to end with `interleave run` |
+| Gitea | Go | Ran end to end with `interleave run`; 1 false alarm (see below) |
+| Mastodon | Ruby on Rails | Ran end to end with `interleave run` |
 | Spree | Ruby on Rails | No real race (its checkout locks correctly), but InterLeave reported 7 false alarms (see below) |
 | Conduit (RealWorld) | Node.js, Prisma | 3 suspects, all safe |
+
+Bugs found in these apps are reported privately to their maintainers first, and are not described here until they are public.
 
 The test suite also drives the proxy with `psql`, `pgbench` and psycopg, over both the simple and the extended query protocol (the one ORMs use).
 
@@ -76,7 +78,7 @@ What to do: check each finding by hand before you report it (InterLeave's report
 
 InterLeave says "race bug" only with proof: an invariant breaks, or the data differs from every order of running the requests one after the other. When it cannot get proof, it says "inconclusive" and gives the reason. Common reasons:
 
-- **One after the other, the app answers 500.** Some apps refuse the second request with a server error, not a 4xx. InterLeave does not trust a baseline with a server error. (Gitea's repo limit came out this way.)
+- **One after the other, the app answers 500.** Some apps refuse the second request with a server error, not a 4xx. InterLeave does not trust a baseline with a server error.
 - **The bad order was not forced.** The second request never reached the same read: the app served it on the same connection, or it waited in the app before it touched the database.
 - **The app sends statements in a pipeline** (several statements before it reads an answer, like pgx batches). The gate holds a connection only at the start of a batch, never inside one, so it may not hold at all.
 - **An invariant is false even one after the other.** Fix the invariant or the test data first.
